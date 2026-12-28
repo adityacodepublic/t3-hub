@@ -55,9 +55,9 @@ t3-hub discover
 t3-hub status
 ```
 
-## Write a watcher anywhere on disk
+## Write a watcher
 
-Create a script in any project folder. You do not need to place files inside `t3-hub`.
+Create a script in any folder:
 
 ```js
 // watch.mjs
@@ -100,7 +100,7 @@ If a project needs custom MCP tools, build a normal MCP server in that project f
 ## How it works
 
 - **Follows T3 Code automatically.** Watchers start when T3 Code opens and pause to `standby` when T3 Code closes. Set `T3_HUB_FOLLOW_T3=0` to keep watchers running without T3 Code.
-- **Raw T3 events and tools.** `t3-hub` passes T3 Code events and tool results straight through without inventing custom rule engines or counters.
+- **Raw T3 events and tools.** Passes raw T3 Code events and tool responses straight through to your scripts.
 - **Local only.** Runs strictly on loopback (`127.0.0.1:4101`), with state in `~/.t3-hub`.
 
 ## SDK
