@@ -6,7 +6,9 @@
 
 Hooks and background scripts for [T3 Code](https://github.com/pingdotgg/t3code) on macOS, Windows, and Linux.
 
-T3 Code stops stdio MCP servers when a session ends, and its built-in Workflows do not trigger on thread turns. `t3-hub` runs one local background bridge so your scripts can react to live T3 Code events and call T3 Code tools from any folder.
+T3 Code does not have a plugin or hook system. I wanted a way to react to turns, send reminders after N turns, and run small background automations across any provider without forking T3 Code or setting up auth in every tool, so I built `t3-hub`.
+
+It stays running while T3 Code is open, streams live T3 Code events to your scripts, and lets any local script or MCP server call T3 Code tools through one shared login.
 
 ## What you can build
 
