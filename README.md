@@ -1,16 +1,38 @@
-# @gitcodepublic/t3-hub
+# t3-hub
 
-A local daemon, SDK, and CLI that shares one T3 Code OAuth session and live MCP event stream across every script and tool on your machine. It has one runtime dependency (`@modelcontextprotocol/sdk`), runs on Node.js 20+, and works on Windows, macOS, and Linux.
+[![npm version](https://img.shields.io/npm/v/%40gitcodepublic%2Ft3-hub?style=flat-square&color=111)](https://www.npmjs.com/package/@gitcodepublic/t3-hub)
+[![node](https://img.shields.io/node/v/%40gitcodepublic%2Ft3-hub?style=flat-square&color=111)](https://nodejs.org)
+[![license](https://img.shields.io/github/license/adityacodepublic/t3-hub?style=flat-square&color=111)](LICENSE)
 
-T3 Code kills stdio MCP servers when a session disconnects, and its built-in Workflows only trigger on timers, webhooks, issues, and pull requests. `t3-hub` stays alive outside T3 Code's session reaper, streams every raw T3 MCP event over local SSE, proxies raw T3 MCP tool calls, and supervises watcher scripts stored in any folder.
+Local daemon and SDK sharing one T3 Code OAuth session and live MCP event stream across every script and tool on your machine. Seven pure ESM files (~2,400 lines, 25 kB packed, one runtime dependency: `@modelcontextprotocol/sdk`) running on Node.js 20+ across Windows, macOS, and Linux.
+
+T3 Code stops stdio MCP servers when a session disconnects, and built-in Workflows only trigger on timers, webhooks, issues, and pull requests. `t3-hub` stays alive outside T3 Code session cleanup, streams raw T3 MCP events over local SSE, proxies raw T3 MCP tool calls, and keeps watcher scripts stored in any folder running.
+
+```text
+  T3 Code Server (/mcp)
+    │  1 shared OAuth session + live push events/stream + raw MCP tools
+    ▼
+  t3-hub daemon (http://127.0.0.1:4101)
+    ├── GET  /events        ──▶ SSE fan-out to any subscriber
+    ├── POST /t3/call       ──▶ proxy any T3 Code MCP tool
+    ├── GET  /t3/discover   ──▶ live events/list + tools/list from T3 Code
+    └── process keeper      ──▶ supervises watcher scripts from any folder
+            │
+            ├── /any/folder/turn-watcher.mjs   (imports @gitcodepublic/t3-hub)
+            └── /any/folder/your-mcp-tool/     (registered directly in T3 Code)
+```
 
 ## Install
+
+Requires Node.js 20+ and a local [T3 Code](https://github.com/pingdotgg/t3code) server.
+
+Install the CLI globally:
 
 ```sh
 npm install -g @gitcodepublic/t3-hub
 ```
 
-To use the SDK inside a project:
+Install the SDK inside a project that imports it:
 
 ```sh
 npm install @gitcodepublic/t3-hub
@@ -22,69 +44,141 @@ npm install @gitcodepublic/t3-hub
 
 ```sh
 t3-hub auth
-# Open the printed authorizeUrl in your browser and approve local access.
+# Open this URL in your browser to connect t3-hub to your local T3 Code server:
+# http://127.0.0.1:3773/oauth/authorize?...
 ```
 
-2. Inspect the live events and MCP tools your running T3 Code server supports.
+2. Query the live events and tools supported by your running T3 Code server.
 
 ```sh
 t3-hub discover
+# T3 MCP URL: http://127.0.0.1:3773/mcp
+# Upstream docs (optional conceptual fallback): https://github.com/pingdotgg/t3code
+#
 # Live T3 Events (6):
 #   - thread.run_settled: A thread's turn ended: completed, failed, interrupted or cancelled.
+#   - thread.needs_input: An agent waits on a person to answer a question or approve an action.
 #   ...
 # Live T3 MCP Tools (68):
 #   - t3_thread_send: ...
 ```
 
-3. Verify the daemon and live push stream are up.
+3. Check daemon health and confirm the push stream is live.
 
 ```sh
 t3-hub status
-# Hub:        http://127.0.0.1:4101 (pid 8308)
+# Hub:        http://127.0.0.1:4101 (pid 10292)
+# Home:       ~/.t3-hub
+# T3 MCP:     http://127.0.0.1:3773/mcp
 # T3 Auth:    valid (mcp-oauth)
 # T3 Events:  live (stream, 6 types)
+# Watchers:   0 registered (0 running)
 ```
 
-Print the agent instructions at any time with `t3-hub --skill`.
+Point any coding agent at `t3-hub` by having it run `t3-hub --skill` (prints [skill/SKILL.md](skill/SKILL.md)).
 
 ## Write a watcher anywhere on disk
 
-Create a script in any project folder. You do not need to place files inside `t3-hub`.
+Put your script in any folder. You do not need to copy files into `t3-hub`.
 
 ```js
+// watch.mjs
 import { useT3Event, callT3 } from "@gitcodepublic/t3-hub";
 
+const sentRuns = new Set();
+
 useT3Event("thread.run_settled", async (ev) => {
-	console.log("Turn ended:", ev.threadId, ev.runId, ev.outcome);
+	if (ev.outcome !== "completed" || !ev.threadId || sentRuns.has(ev.runId)) {
+		return;
+	}
+	const result = await callT3("t3_thread_send", {
+		threadId: ev.threadId,
+		message: "Check tests before you continue.",
+		mode: "queue",
+	});
+	if (result?.runId) {
+		sentRuns.add(result.runId);
+	}
 });
 ```
 
-Run `node watch.mjs` once (or `t3-hub add ./watch.mjs`). `t3-hub` registers the script, runs it in the background outside T3 Code's session cleanup, and restarts it if it crashes.
+Run `node watch.mjs` once (or `t3-hub add ./watch.mjs`). `useT3Event` starts the daemon, registers the script, and exits cleanly while `t3-hub` runs the script in the background and restarts it if it crashes.
 
 ```sh
-t3-hub ls             # list running watchers
-t3-hub logs watch     # view captured stdout and stderr
-t3-hub events         # tail live raw events
-t3-hub rm watch       # stop and unregister the watcher
+t3-hub ls             # watch  [running]  pid=14210  restarts=0  .../watch.mjs
+t3-hub logs watch     # captured stdout and stderr
+t3-hub events         # live-tail raw events in your terminal
+t3-hub rm watch       # stop process tree and unregister
 ```
 
-To debug in the foreground without registering, set `T3_HUB_FOREGROUND=1`.
+Set `T3_HUB_FOREGROUND=1` or pass `{ foreground: true }` to run a script in the foreground without registering it.
+
+> [!IMPORTANT]
+> Keep long-lived `useT3Event` listeners in their own script file, separate from stdio MCP servers. Inside a stdio MCP server, call `callT3`, `sendToThread`, or `ensureService("./watch.mjs")`.
+
+## SDK reference
+
+| Export | Behavior |
+| --- | --- |
+| `useT3Event(type, handler, options)` | Subscribes to a raw T3 event name, an array of names, or `"*"`. Receives `(data, envelope)` and returns an unsubscribe function. |
+| `callT3(toolName, args)` | Runs any T3 Code MCP tool through the shared OAuth session. |
+| `sendToThread({ threadId, message, mode, clientRequestId })` | Calls `t3_thread_send` (`"auto"`, `"queue"`, or `"restart"`) with local `t3 thread send` CLI fallback. |
+| `emitEvent(type, data)` | Broadcasts a custom event to all connected `useT3Event` listeners. |
+| `ensureService(scriptPath, options)` | Idempotently registers and starts a background script from any folder. |
+| `discoverT3()` | Queries live `events/list` and `tools/list` from the running T3 Code server. |
+
+## CLI reference
+
+Run `t3-hub --help` for all flags.
+
+| Command | Behavior |
+| --- | --- |
+| `t3-hub --skill` | Print the bundled agent instructions. |
+| `t3-hub status [--json]` | Show daemon health, OAuth status, event stream mode, and watcher counts. |
+| `t3-hub auth` | Start local T3 OAuth and print the authorization URL. |
+| `t3-hub discover [--json]` | Query live T3 events and tools from the running server. |
+| `t3-hub ls [--json]` | List registered watchers, PIDs, status, and restart counts. |
+| `t3-hub add <script> [--id name] [--cmd bin]` | Register and start a watcher script. |
+| `t3-hub start\|stop\|restart\|rm <id>` | Manage a registered watcher. |
+| `t3-hub logs <id> [-n 50]` | Print captured stdout and stderr for a watcher. |
+| `t3-hub events [--type a,b] [--replay N]` | Live-tail raw T3 and custom events. |
+| `t3-hub emit <type> [json]` | Emit a custom test event. |
+| `t3-hub call <tool> [json]` | Invoke any T3 Code MCP tool from the shell. |
+
+## How it compares with T3 Workflows
+
+| Capability | T3 Workflows (`~/.t3/workflows`) | `t3-hub` |
+| --- | --- | --- |
+| Durable multi-stage pipelines (schedules, webhooks, issues, PRs) | Built in | Not its job |
+| React to `thread.run_settled` and other live thread milestones | Not supported | Real-time push via `events/stream` |
+| Share one local T3 OAuth session across local tools and scripts | Internal only | Shared across any script or MCP server |
+| Run lightweight background watchers in any project folder | Not supported | Built-in process keeper |
+
+Use T3 Workflows for durable multi-step pipelines triggered by timers, webhooks, issues, or pull requests. Use `t3-hub` when you need live thread milestones, shared local T3 OAuth, or always-on background watchers.
 
 ## Design choices
 
-- **Raw T3 events and tools.** `t3-hub` does not invent turn counters, rule engines, or custom event schemas. Call `t3-hub discover` to read live schemas from your running T3 Code server, and see [the T3 Code repository](https://github.com/pingdotgg/t3code) for conceptual docs.
-- **No MCP tool hosting.** Register any custom MCP server directly in T3 Code with `t3_mcp_server_update`. Use `callT3` or `sendToThread` from `@gitcodepublic/t3-hub` inside your tools when they need T3 access.
-- **Cross-OS process isolation.** The daemon starts via Windows Task Scheduler with `conhost.exe --headless` (no VBScript and no console window flash), `systemd-run --user` outside T3 Code's agent slice on Linux, and detached spawn with `T3CODE_AGENT_SCOPE_UNIT` stripped on macOS.
-- **Loopback only.** Both the daemon (`127.0.0.1:4101`) and the T3 client reject non-loopback URLs. State lives in `~/.t3-hub` (override with `T3_HUB_HOME`), with `0600` permissions on `t3-oauth.json` on POSIX.
+- **Raw events and live discovery.** `t3-hub` passes T3 Code events and tool results straight through without inventing turn counters or rule engines. Each watcher owns its own state and guards. `t3-hub discover` queries the running server so docs never drift across T3 Code upgrades.
+- **No MCP tool hosting.** Register custom MCP servers directly in T3 Code with `t3_mcp_server_update`.
+- **Cross-OS session escape.** The daemon starts via Windows Task Scheduler with `conhost.exe --headless` (no VBScript and no blank console window), `systemd-run --user --slice=app.slice` on Linux, and detached spawn with `T3CODE_AGENT_SCOPE_UNIT` stripped on macOS.
+- **Crash-loop protection.** Managed watchers restart with exponential backoff and pause as `crashed` after 5 exits in 30 seconds until you run `t3-hub restart <id>`.
+- **Loopback only.** Both the daemon (`127.0.0.1:4101`) and T3 client reject non-loopback URLs. State stays in `~/.t3-hub` with `0600` permissions on `t3-oauth.json` on POSIX.
 
 ## Environment variables
 
 - `T3_HUB_HOME` overrides the state directory (default: `~/.t3-hub`).
 - `T3_HUB_PORT` overrides the loopback port (default: `4101`).
+- `T3_HUB_URL` overrides the full loopback daemon URL for SDK and CLI clients.
 - `T3_MCP_URL` overrides T3 Code `/mcp` detection (default: `~/.t3/userdata/server-runtime.json`).
 - `T3_CLI_PATH` overrides the `t3` binary path used for CLI fallback.
 - `T3_HUB_FOREGROUND=1` keeps `useT3Event` scripts in the foreground.
 
+## Tests
+
+```sh
+npm test
+```
+
 ## License
 
-MIT
+[MIT](LICENSE)

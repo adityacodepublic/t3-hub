@@ -1,9 +1,25 @@
 {
   "name": "@gitcodepublic/t3-hub",
   "version": "0.1.0",
-  "description": "Shared local T3 Code event stream, OAuth bridge, and cross-OS watcher keeper",
+  "description": "Local daemon and SDK sharing one T3 Code OAuth session and live MCP event stream",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adityacodepublic/t3-hub.git"
+  },
+  "homepage": "https://github.com/adityacodepublic/t3-hub#readme",
+  "bugs": {
+    "url": "https://github.com/adityacodepublic/t3-hub/issues"
+  },
+  "keywords": [
+    "t3code",
+    "mcp",
+    "daemon",
+    "events",
+    "watcher",
+    "cli"
+  ],
   "bin": {
     "t3-hub": "bin/t3-hub.mjs"
   },
@@ -15,7 +31,8 @@
     "bin",
     "src",
     "skill",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20.0.0"
