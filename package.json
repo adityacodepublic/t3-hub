@@ -1,0 +1,33 @@
+{
+  "name": "@gitcodepublic/t3-hub",
+  "version": "0.1.0",
+  "description": "Shared local T3 Code event stream, OAuth bridge, and cross-OS watcher keeper",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "t3-hub": "bin/t3-hub.mjs"
+  },
+  "exports": {
+    ".": "./src/sdk.mjs",
+    "./sdk": "./src/sdk.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/daemon.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3"
+  }
+}

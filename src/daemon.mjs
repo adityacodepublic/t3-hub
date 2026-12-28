@@ -1,0 +1,364 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import {
+  appendLog,
+  assertLoopbackUrl,
+  detectT3McpUrl,
+  ensureDir,
+  getHubHome,
+  getHubPort,
+  isPidAlive,
+} from "./config.mjs";
+import { ServiceSupervisor } from "./supervisor.mjs";
+import { LocalT3Client } from "./t3-client.mjs";
+
+const MAX_RECENT_EVENTS = 200;
+
+function parseArgs(argv) {
+  const opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--home" && argv[i + 1]) opts.hubHome = argv[++i];
+    else if (a === "--port" && argv[i + 1]) opts.port = Number(argv[++i]);
+    else if (a === "--t3-mcp-url" && argv[i + 1]) opts.t3McpUrl = argv[++i];
+  }
+  return opts;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(new Error(`Invalid JSON body: ${err.message}`));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(data));
+}
+
+export class T3HubDaemon {
+  constructor({ hubHome, port, t3McpUrl } = {}) {
+    this.hubHome = getHubHome(hubHome);
+    this.port = getHubPort(port);
+    this.host = "127.0.0.1";
+    this.hubUrl = `http://${this.host}:${this.port}`;
+    this.pidFile = path.join(this.hubHome, "hub.pid");
+    this.logFile = path.join(this.hubHome, "hub.log");
+
+    const resolvedMcpUrl = t3McpUrl
+      ? assertLoopbackUrl(t3McpUrl, "t3McpUrl")
+      : detectT3McpUrl();
+
+    this.t3 = new LocalT3Client({
+      hubHome: this.hubHome,
+      hubUrl: this.hubUrl,
+      mcpUrl: resolvedMcpUrl,
+    });
+    this.supervisor = new ServiceSupervisor({
+      hubHome: this.hubHome,
+      hubUrl: this.hubUrl,
+    });
+
+    this.sseClients = new Set(); // { res, types: Set<string> | null }
+    this.recentEvents = [];
+    this.keepaliveTimer = null;
+    this.server = null;
+  }
+
+  _broadcastEvent(envelope) {
+    this.recentEvents.push(envelope);
+    if (this.recentEvents.length > MAX_RECENT_EVENTS) {
+      this.recentEvents.splice(0, this.recentEvents.length - MAX_RECENT_EVENTS);
+    }
+    const frame = `event: hub\ndata: ${JSON.stringify(envelope)}\n\n`;
+    for (const client of this.sseClients) {
+      if (client.types && !client.types.has(envelope.type) && !client.types.has("*")) {
+        continue;
+      }
+      try {
+        client.res.write(frame);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+  }
+
+  getStatus() {
+    return {
+      ok: true,
+      pid: process.pid,
+      hubUrl: this.hubUrl,
+      hubHome: this.hubHome,
+      t3: this.t3.getStatus(),
+      sseSubscribers: this.sseClients.size,
+      services: this.supervisor.list(),
+    };
+  }
+
+  async start() {
+    ensureDir(this.hubHome);
+    if (fs.existsSync(this.pidFile)) {
+      try {
+        const prevPid = Number(fs.readFileSync(this.pidFile, "utf8").trim());
+        if (prevPid !== process.pid && isPidAlive(prevPid)) {
+          appendLog(this.logFile, `Hub already running (pid ${prevPid}); exiting duplicate.`);
+          process.exit(0);
+        }
+      } catch {}
+    }
+    fs.writeFileSync(this.pidFile, String(process.pid), "utf8");
+
+    this.t3.onEvent((envelope) => {
+      this._broadcastEvent(envelope);
+    });
+    this.t3.startEventStream();
+
+    this.keepaliveTimer = setInterval(() => {
+      for (const client of this.sseClients) {
+        try {
+          client.res.write(`: keepalive ${Date.now()}\n\n`);
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+    }, 25_000);
+
+    this.server = http.createServer(async (req, res) => {
+      try {
+        const u = new URL(req.url || "/", this.hubUrl);
+        const p = u.pathname;
+
+        if (req.method === "GET" && p === "/health") {
+          return sendJson(res, 200, this.getStatus());
+        }
+
+        if (req.method === "POST" && p === "/api/t3/auth/start") {
+          const out = await this.t3.startLocalOAuth();
+          return sendJson(res, 200, out);
+        }
+
+        if (req.method === "POST" && p === "/api/t3/auth/reload") {
+          this.t3.reloadAuthFromDisk();
+          await this.t3.resetConnection();
+          this.t3.stopEventStream();
+          this.t3.startEventStream();
+          return sendJson(res, 200, { ok: true, t3: this.t3.getStatus() });
+        }
+
+        if (req.method === "GET" && p === "/t3/discover") {
+          const out = await this.t3.discover();
+          return sendJson(res, 200, out);
+        }
+
+        if (req.method === "POST" && p === "/t3/call") {
+          const body = await readJsonBody(req);
+          if (!body?.name || typeof body.name !== "string") {
+            return sendJson(res, 400, { ok: false, error: "Missing required `name` field" });
+          }
+          const result = await this.t3.callMcpTool(body.name, body.args || {});
+          if (result === null) {
+            return sendJson(res, 401, {
+              ok: false,
+              error: this.t3.getStatus().authWarning || "T3 OAuth is not connected",
+            });
+          }
+          return sendJson(res, 200, { ok: true, result });
+        }
+
+        if (req.method === "POST" && p === "/t3/send") {
+          const body = await readJsonBody(req);
+          if (!body?.threadId || !body?.message) {
+            return sendJson(res, 400, { ok: false, error: "Requires `threadId` and `message`" });
+          }
+          const out = await this.t3.sendToThread({
+            threadId: String(body.threadId),
+            message: String(body.message),
+            mode: body.mode || "auto",
+            clientRequestId: body.clientRequestId,
+          });
+          return sendJson(res, 200, { ok: true, ...out });
+        }
+
+        if (req.method === "GET" && p === "/events") {
+          const typeParam = u.searchParams.get("type");
+          const types = typeParam
+            ? new Set(
+                typeParam
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              )
+            : null;
+          const replay = Math.max(0, Math.min(Number(u.searchParams.get("replay") || 0), MAX_RECENT_EVENTS));
+
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+          });
+          res.write(`: connected\n\n`);
+
+          if (replay > 0) {
+            const slice = this.recentEvents.slice(-replay);
+            for (const ev of slice) {
+              if (!types || types.has(ev.type) || types.has("*")) {
+                res.write(`event: hub\ndata: ${JSON.stringify(ev)}\n\n`);
+              }
+            }
+          }
+
+          const client = { res, types };
+          this.sseClients.add(client);
+          req.on("close", () => {
+            this.sseClients.delete(client);
+          });
+          return;
+        }
+
+        if (req.method === "POST" && p === "/events/emit") {
+          const body = await readJsonBody(req);
+          if (!body?.type || typeof body.type !== "string") {
+            return sendJson(res, 400, { ok: false, error: "Requires `type` string" });
+          }
+          const envelope = {
+            source: "custom",
+            type: body.type,
+            eventId: `custom_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            cursor: null,
+            receivedAt: new Date().toISOString(),
+            data: body.data ?? {},
+          };
+          this._broadcastEvent(envelope);
+          return sendJson(res, 200, { ok: true, event: envelope });
+        }
+
+        if (req.method === "GET" && p === "/services") {
+          return sendJson(res, 200, { ok: true, services: this.supervisor.list() });
+        }
+
+        if (req.method === "POST" && p === "/services/register") {
+          const body = await readJsonBody(req);
+          // Idempotent check: if already running with exact same script/cmd/args and force !== true, keep running.
+          if (body?.id && !body?.force) {
+            const existing = this.supervisor.get(body.id);
+            if (
+              existing &&
+              existing.status === "running" &&
+              path.resolve(existing.script) === path.resolve(body.cwd || process.cwd(), body.script)
+            ) {
+              return sendJson(res, 200, { ok: true, service: existing, unchanged: true });
+            }
+          }
+          const service = await this.supervisor.register(body);
+          return sendJson(res, 200, { ok: true, service });
+        }
+
+        const svcMatch = p.match(/^\/services\/([^/]+)(?:\/(start|stop|restart|logs))?$/);
+        if (svcMatch) {
+          const id = decodeURIComponent(svcMatch[1]);
+          const action = svcMatch[2];
+          if (req.method === "DELETE" && !action) {
+            const out = await this.supervisor.remove(id);
+            return sendJson(res, 200, { ok: true, ...out });
+          }
+          if (req.method === "POST" && action === "start") {
+            return sendJson(res, 200, { ok: true, service: await this.supervisor.start(id) });
+          }
+          if (req.method === "POST" && action === "stop") {
+            return sendJson(res, 200, { ok: true, service: await this.supervisor.stop(id, { disable: true }) });
+          }
+          if (req.method === "POST" && action === "restart") {
+            return sendJson(res, 200, { ok: true, service: await this.supervisor.restart(id) });
+          }
+          if (req.method === "GET" && action === "logs") {
+            const lines = Number(u.searchParams.get("lines") || 50);
+            return sendJson(res, 200, { ok: true, id, logs: this.supervisor.readLogs(id, lines) });
+          }
+        }
+
+        if (req.method === "POST" && p === "/shutdown") {
+          sendJson(res, 200, { ok: true, shuttingDown: true });
+          setTimeout(() => {
+            this.stop().finally(() => process.exit(0));
+          }, 50);
+          return;
+        }
+
+        sendJson(res, 404, { ok: false, error: `Not found: ${req.method} ${p}` });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(this.port, this.host, resolve);
+    });
+
+    await this.supervisor.startAll();
+    const msg = `t3-hub daemon listening on ${this.hubUrl} (home: ${this.hubHome}, T3: ${this.t3.getStatus().mode})`;
+    appendLog(this.logFile, msg);
+    console.error(`[t3-hub] ${msg}`);
+  }
+
+  async stop() {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+    for (const client of this.sseClients) {
+      try {
+        client.res.end();
+      } catch {}
+    }
+    this.sseClients.clear();
+    await this.supervisor.stopAll();
+    this.t3.stopEventStream();
+    await this.t3.resetConnection();
+    if (this.server) {
+      await new Promise((resolve) => this.server.close(() => resolve()));
+      this.server = null;
+    }
+    try {
+      if (fs.existsSync(this.pidFile) && Number(fs.readFileSync(this.pidFile, "utf8").trim()) === process.pid) {
+        fs.unlinkSync(this.pidFile);
+      }
+    } catch {}
+  }
+}
+
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+
+if (isEntrypoint) {
+  const cliOpts = parseArgs(process.argv.slice(2));
+  const daemon = new T3HubDaemon(cliOpts);
+  process.on("uncaughtException", (err) => {
+    appendLog(daemon.logFile, `Uncaught exception: ${err?.stack || err}`);
+  });
+  process.on("unhandledRejection", (err) => {
+    appendLog(daemon.logFile, `Unhandled rejection: ${err?.stack || err}`);
+  });
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.on(sig, () => {
+      daemon.stop().finally(() => process.exit(0));
+    });
+  }
+  daemon.start().catch((err) => {
+    appendLog(daemon.logFile, `Fatal startup error: ${err?.stack || err}`);
+    console.error("[t3-hub] Fatal startup error:", err);
+    process.exit(1);
+  });
+}

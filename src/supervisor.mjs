@@ -1,0 +1,385 @@
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import { ensureDir, readJsonFile, writeJsonFile } from "./config.mjs";
+
+const execFileAsync = promisify(execFile);
+
+const MAX_LOG_BYTES = 1024 * 1024; // 1 MiB cap per service log
+const CRASH_WINDOW_MS = 30_000;
+const MAX_CRASHES_IN_WINDOW = 5;
+
+function slugifyId(raw) {
+  const cleaned = String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || `svc-${Date.now()}`;
+}
+
+export function inferServiceId(scriptPath) {
+  const abs = path.resolve(scriptPath);
+  const base = path.basename(abs, path.extname(abs));
+  if (/^(index|main|watch|watcher|daemon|server)$/i.test(base)) {
+    const parent = path.basename(path.dirname(abs));
+    if (parent) return slugifyId(parent);
+  }
+  return slugifyId(base);
+}
+
+export function inferCommandForScript(scriptPath, explicitCmd) {
+  if (explicitCmd) return explicitCmd;
+  const ext = path.extname(scriptPath).toLowerCase();
+  if (ext === ".py") return process.platform === "win32" ? "python" : "python3";
+  if (ext === ".sh") return "sh";
+  if (ext === ".ps1") return "powershell.exe";
+  return process.execPath;
+}
+
+async function killProcessTree(child) {
+  const pid = child?.pid;
+  if (!pid) return;
+
+  if (process.platform === "win32") {
+    try {
+      await execFileAsync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        timeout: 5000,
+      });
+      return;
+    } catch {}
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+    return;
+  }
+
+  // POSIX: child was spawned with detached: true so -pid signals the entire process group.
+  const signalGroup = (sig) => {
+    try {
+      process.kill(-pid, sig);
+      return true;
+    } catch {
+      try {
+        process.kill(pid, sig);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  if (!signalGroup("SIGTERM")) return;
+
+  const exited = await new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve(true);
+    const timer = setTimeout(() => resolve(false), 3000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+
+  if (!exited) {
+    signalGroup("SIGKILL");
+  }
+}
+
+export class ServiceSupervisor {
+  constructor({ hubHome, hubUrl }) {
+    this.hubHome = hubHome;
+    this.hubUrl = hubUrl;
+    this.servicesFile = path.join(hubHome, "services.json");
+    this.logsDir = path.join(hubHome, "logs");
+    ensureDir(this.logsDir);
+
+    this.configs = new Map();
+    this.runtimes = new Map();
+    this.stopping = false;
+
+    const saved = readJsonFile(this.servicesFile, []);
+    for (const item of Array.isArray(saved) ? saved : []) {
+      if (item?.id && item?.script) {
+        this.configs.set(item.id, item);
+      }
+    }
+  }
+
+  _persist() {
+    writeJsonFile(this.servicesFile, Array.from(this.configs.values()));
+  }
+
+  _logPath(id) {
+    return path.join(this.logsDir, `${id}.log`);
+  }
+
+  _appendServiceLog(id, text) {
+    const file = this._logPath(id);
+    try {
+      ensureDir(this.logsDir);
+      if (fs.existsSync(file) && fs.statSync(file).size > MAX_LOG_BYTES) {
+        const tail = fs.readFileSync(file, "utf8").slice(-Math.floor(MAX_LOG_BYTES / 2));
+        fs.writeFileSync(file, tail, "utf8");
+      }
+      fs.appendFileSync(file, text, "utf8");
+    } catch {}
+  }
+
+  _ensureRuntime(id) {
+    let rt = this.runtimes.get(id);
+    if (!rt) {
+      rt = {
+        child: null,
+        pid: null,
+        status: "stopped",
+        startedAt: null,
+        lastExitCode: null,
+        lastSignal: null,
+        restarts: 0,
+        crashTimestamps: [],
+        restartTimer: null,
+        manualStop: false,
+      };
+      this.runtimes.set(id, rt);
+    }
+    return rt;
+  }
+
+  list() {
+    return Array.from(this.configs.values()).map((cfg) => {
+      const rt = this.runtimes.get(cfg.id);
+      return {
+        ...cfg,
+        status: rt?.status || "stopped",
+        pid: rt?.pid || null,
+        startedAt: rt?.startedAt || null,
+        restarts: rt?.restarts || 0,
+        lastExitCode: rt?.lastExitCode ?? null,
+        lastSignal: rt?.lastSignal ?? null,
+        logFile: this._logPath(cfg.id),
+      };
+    });
+  }
+
+  get(id) {
+    return this.list().find((s) => s.id === id) || null;
+  }
+
+  async register({ id, script, cwd, cmd, args = [], env = {}, enabled = true }) {
+    if (!script || typeof script !== "string") {
+      throw new Error("register requires `script` path");
+    }
+    const absScript = path.resolve(cwd || process.cwd(), script);
+    if (!fs.existsSync(absScript)) {
+      throw new Error(`Script does not exist: ${absScript}`);
+    }
+    const absCwd = path.resolve(cwd || path.dirname(absScript));
+    const serviceId = id ? slugifyId(id) : inferServiceId(absScript);
+    const resolvedCmd = inferCommandForScript(absScript, cmd);
+
+    const existing = this.configs.get(serviceId);
+    const now = new Date().toISOString();
+    const record = {
+      id: serviceId,
+      script: absScript,
+      cwd: absCwd,
+      cmd: resolvedCmd,
+      args: Array.isArray(args) ? args.map(String) : [],
+      env: env && typeof env === "object" ? env : {},
+      enabled: Boolean(enabled),
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+
+    this.configs.set(serviceId, record);
+    this._persist();
+
+    if (record.enabled) {
+      await this.restart(serviceId);
+    } else {
+      await this.stop(serviceId);
+    }
+    return this.get(serviceId);
+  }
+
+  async start(id) {
+    const cfg = this.configs.get(id);
+    if (!cfg) throw new Error(`Unknown service: ${id}`);
+
+    const rt = this._ensureRuntime(id);
+    if (rt.restartTimer) {
+      clearTimeout(rt.restartTimer);
+      rt.restartTimer = null;
+    }
+    if (rt.child && rt.status === "running") {
+      return this.get(id);
+    }
+
+    rt.manualStop = false;
+    cfg.enabled = true;
+    this._persist();
+
+    const spawnArgs =
+      path.extname(cfg.script).toLowerCase() === ".ps1"
+        ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cfg.script, ...cfg.args]
+        : [cfg.script, ...cfg.args];
+
+    const childEnv = {
+      ...process.env,
+      ...cfg.env,
+      T3_HUB_MANAGED: "1",
+      T3_HUB_URL: this.hubUrl,
+      T3_HUB_PORT: String(new URL(this.hubUrl).port || 4101),
+      T3_HUB_HOME: this.hubHome,
+      T3_HUB_SERVICE_ID: id,
+    };
+    delete childEnv.T3CODE_THREAD_ID;
+    delete childEnv.T3CODE_MCP_SERVER;
+    delete childEnv.T3CODE_AGENT_SCOPE_UNIT;
+
+    this._appendServiceLog(
+      id,
+      `\n[${new Date().toISOString()}] [t3-hub] starting: ${cfg.cmd} ${spawnArgs.join(" ")}\n`,
+    );
+
+    const child = spawn(cfg.cmd, spawnArgs, {
+      cwd: cfg.cwd,
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+
+    rt.child = child;
+    rt.pid = child.pid || null;
+    rt.status = "running";
+    rt.startedAt = new Date().toISOString();
+
+    child.stdout?.on("data", (chunk) => this._appendServiceLog(id, chunk.toString("utf8")));
+    child.stderr?.on("data", (chunk) => this._appendServiceLog(id, chunk.toString("utf8")));
+
+    child.on("error", (err) => {
+      this._appendServiceLog(id, `[${new Date().toISOString()}] [t3-hub] spawn error: ${err.message}\n`);
+    });
+
+    child.on("exit", (code, signal) => {
+      if (rt.child !== child) return;
+      rt.child = null;
+      rt.pid = null;
+      rt.lastExitCode = code;
+      rt.lastSignal = signal;
+      this._appendServiceLog(
+        id,
+        `[${new Date().toISOString()}] [t3-hub] exited (code=${code}, signal=${signal})\n`,
+      );
+
+      if (this.stopping || rt.manualStop || !this.configs.get(id)?.enabled) {
+        rt.status = "stopped";
+        return;
+      }
+
+      const now = Date.now();
+      rt.crashTimestamps = rt.crashTimestamps.filter((ts) => now - ts < CRASH_WINDOW_MS);
+      rt.crashTimestamps.push(now);
+
+      if (rt.crashTimestamps.length >= MAX_CRASHES_IN_WINDOW) {
+        rt.status = "crashed";
+        this._appendServiceLog(
+          id,
+          `[${new Date().toISOString()}] [t3-hub] crash loop detected (${MAX_CRASHES_IN_WINDOW} exits in 30s); paused until manual restart.\n`,
+        );
+        return;
+      }
+
+      const delayMs = Math.min(1000 * 2 ** (rt.crashTimestamps.length - 1), 15_000);
+      rt.status = "restarting";
+      rt.restarts += 1;
+      rt.restartTimer = setTimeout(() => {
+        rt.restartTimer = null;
+        if (!this.stopping && !rt.manualStop && this.configs.get(id)?.enabled) {
+          this.start(id).catch(() => {});
+        }
+      }, delayMs);
+    });
+
+    return this.get(id);
+  }
+
+  async stop(id, { disable = false } = {}) {
+    const cfg = this.configs.get(id);
+    if (!cfg) throw new Error(`Unknown service: ${id}`);
+
+    const rt = this._ensureRuntime(id);
+    rt.manualStop = true;
+    if (rt.restartTimer) {
+      clearTimeout(rt.restartTimer);
+      rt.restartTimer = null;
+    }
+    if (disable) {
+      cfg.enabled = false;
+      this._persist();
+    }
+    if (rt.child) {
+      const child = rt.child;
+      await killProcessTree(child);
+      rt.child = null;
+      rt.pid = null;
+    }
+    rt.status = "stopped";
+    return this.get(id);
+  }
+
+  async restart(id) {
+    const cfg = this.configs.get(id);
+    if (!cfg) throw new Error(`Unknown service: ${id}`);
+    const rt = this._ensureRuntime(id);
+    rt.crashTimestamps = [];
+    await this.stop(id, { disable: false });
+    return this.start(id);
+  }
+
+  async remove(id) {
+    if (!this.configs.has(id)) throw new Error(`Unknown service: ${id}`);
+    await this.stop(id, { disable: true });
+    this.configs.delete(id);
+    this.runtimes.delete(id);
+    this._persist();
+    return { removed: true, id };
+  }
+
+  readLogs(id, lines = 50) {
+    const file = this._logPath(id);
+    if (!fs.existsSync(file)) return "";
+    const text = fs.readFileSync(file, "utf8");
+    const split = text.split(/\r?\n/);
+    const n = Math.max(1, Math.min(Number(lines) || 50, 1000));
+    return split.slice(-n).join("\n");
+  }
+
+  async startAll() {
+    for (const cfg of this.configs.values()) {
+      if (cfg.enabled) {
+        try {
+          await this.start(cfg.id);
+        } catch (err) {
+          this._appendServiceLog(cfg.id, `[t3-hub] failed to start on boot: ${err?.message || err}\n`);
+        }
+      }
+    }
+  }
+
+  async stopAll() {
+    this.stopping = true;
+    const ids = Array.from(this.configs.keys());
+    await Promise.all(
+      ids.map(async (id) => {
+        const rt = this.runtimes.get(id);
+        if (!rt) return;
+        if (rt.restartTimer) clearTimeout(rt.restartTimer);
+        if (rt.child) await killProcessTree(rt.child);
+      }),
+    );
+  }
+}
