@@ -1,7 +1,7 @@
 {
   "name": "@gitcodepublic/t3-hub",
   "version": "0.2.0",
-  "description": "Hooks, turn reminders, and background scripts for T3 Code on mac, windows and linux",
+  "description": "Hooks and background scripts for T3 Code on mac, windows and linux",
   "type": "module",
   "license": "MIT",
   "repository": {

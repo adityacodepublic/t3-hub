@@ -4,7 +4,7 @@
 [![node](https://img.shields.io/node/v/%40gitcodepublic%2Ft3-hub?style=flat-square&color=111)](https://nodejs.org)
 [![license](https://img.shields.io/github/license/adityacodepublic/t3-hub?style=flat-square&color=111)](LICENSE)
 
-Hooks, turn reminders, and background scripts for [T3 Code](https://github.com/pingdotgg/t3code) on macOS, Windows, and Linux.
+Hooks and background scripts for [T3 Code](https://github.com/pingdotgg/t3code) on macOS, Windows, and Linux.
 
 React to finished turns, agent questions, and pull request wakes from any folder without forking T3 Code, and share one local T3 Code login across all your local tools and MCP servers. Eight pure ESM files (~3,200 lines, 33 kB packed, one runtime dependency: `@modelcontextprotocol/sdk`) running on Node.js 20+.
 
