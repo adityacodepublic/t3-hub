@@ -1,6 +1,6 @@
 {
   "name": "@gitcodepublic/t3-hub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local daemon and SDK sharing one T3 Code OAuth session and live MCP event stream",
   "type": "module",
   "license": "MIT",

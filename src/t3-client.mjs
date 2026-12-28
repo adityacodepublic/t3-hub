@@ -73,6 +73,20 @@ export class LocalT3Client {
     this.auth = readJsonFile(this.oauthFile, null);
   }
 
+  async setMcpUrl(newUrl) {
+    const normalized = assertLoopbackUrl(newUrl, "T3_MCP_URL");
+    if (normalized === this.mcpUrl) return false;
+    this.mcpUrl = normalized;
+    this.origin = new URL(normalized).origin;
+    this.cursors.clear();
+    await this.resetConnection();
+    if (this.eventAbort) {
+      this.stopEventStream();
+      this.startEventStream();
+    }
+    return true;
+  }
+
   getStatus() {
     const hasToken = Boolean(this.auth?.accessToken);
     const expiresMs = this.auth?.expiresAt ? Date.parse(this.auth.expiresAt) : null;
@@ -666,7 +680,7 @@ export class LocalT3Client {
         if (signal.aborted) return;
         this.eventStatus = "retrying";
         await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(backoffMs * 2, 15_000);
+        backoffMs = Math.min(backoffMs * 2, 5_000);
       }
     }
   }

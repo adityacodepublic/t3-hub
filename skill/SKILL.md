@@ -82,9 +82,10 @@ Run `node watch.mjs` once, or run `t3-hub add ./watch.mjs`. Verify that the watc
 
 Run `t3-hub --help` for the full list of commands and flags. These commands cover common tasks:
 
-- `t3-hub status` checks daemon health, T3 OAuth expiry, event stream status, and running watchers.
+- `t3-hub service install`, `uninstall`, `start`, `stop`, `restart`, and `status` manage the cross-OS login boot service (`schtasks` on Windows, `launchd` on macOS, `systemd --user` on Linux).
+- `t3-hub status`, `t3-hub start`, and `t3-hub stop` check or control the hub service (and show whether T3 Code is online or in standby).
 - `t3-hub auth` starts local T3 OAuth and prints the browser authorization URL.
-- `t3-hub ls`, `t3-hub add`, `t3-hub restart`, `t3-hub stop`, and `t3-hub rm` manage registered watchers.
+- `t3-hub ls`, `t3-hub add`, `t3-hub restart <id>`, `t3-hub stop <id>`, and `t3-hub rm <id>` manage registered watchers. Watchers run while T3 Code is online and pause to `standby` when T3 Code closes.
 - `t3-hub logs <id>` prints captured stdout and stderr for one watcher.
 - `t3-hub events` tails live raw events in your terminal.
 - `t3-hub emit` sends a custom test event.

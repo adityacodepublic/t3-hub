@@ -98,6 +98,7 @@ export class ServiceSupervisor {
     this.configs = new Map();
     this.runtimes = new Map();
     this.stopping = false;
+    this.t3Paused = false;
 
     const saved = readJsonFile(this.servicesFile, []);
     for (const item of Array.isArray(saved) ? saved : []) {
@@ -150,9 +151,13 @@ export class ServiceSupervisor {
   list() {
     return Array.from(this.configs.values()).map((cfg) => {
       const rt = this.runtimes.get(cfg.id);
+      const status =
+        this.t3Paused && cfg.enabled && (!rt || rt.status === "stopped" || rt.status === "standby")
+          ? "standby"
+          : rt?.status || "stopped";
       return {
         ...cfg,
-        status: rt?.status || "stopped",
+        status,
         pid: rt?.pid || null,
         startedAt: rt?.startedAt || null,
         restarts: rt?.restarts || 0,
@@ -197,7 +202,12 @@ export class ServiceSupervisor {
     this._persist();
 
     if (record.enabled) {
-      await this.restart(serviceId);
+      if (this.t3Paused) {
+        const rt = this._ensureRuntime(serviceId);
+        rt.status = "standby";
+      } else {
+        await this.restart(serviceId);
+      }
     } else {
       await this.stop(serviceId);
     }
@@ -214,6 +224,14 @@ export class ServiceSupervisor {
       rt.restartTimer = null;
     }
     if (rt.child && rt.status === "running") {
+      return this.get(id);
+    }
+
+    if (this.t3Paused) {
+      rt.manualStop = false;
+      cfg.enabled = true;
+      this._persist();
+      rt.status = "standby";
       return this.get(id);
     }
 
@@ -275,8 +293,8 @@ export class ServiceSupervisor {
         `[${new Date().toISOString()}] [t3-hub] exited (code=${code}, signal=${signal})\n`,
       );
 
-      if (this.stopping || rt.manualStop || !this.configs.get(id)?.enabled) {
-        rt.status = "stopped";
+      if (this.stopping || this.t3Paused || rt.manualStop || !this.configs.get(id)?.enabled) {
+        rt.status = this.t3Paused && this.configs.get(id)?.enabled ? "standby" : "stopped";
         return;
       }
 
@@ -358,7 +376,58 @@ export class ServiceSupervisor {
     return split.slice(-n).join("\n");
   }
 
+  async pauseAllForT3Offline() {
+    if (this.t3Paused) return;
+    this.t3Paused = true;
+    const ids = Array.from(this.configs.keys());
+    await Promise.all(
+      ids.map(async (id) => {
+        const cfg = this.configs.get(id);
+        const rt = this._ensureRuntime(id);
+        if (rt.restartTimer) {
+          clearTimeout(rt.restartTimer);
+          rt.restartTimer = null;
+        }
+        if (rt.child) {
+          const child = rt.child;
+          this._appendServiceLog(id, `[${new Date().toISOString()}] [t3-hub] T3 Code offline; pausing watcher.\n`);
+          await killProcessTree(child);
+          rt.child = null;
+          rt.pid = null;
+        }
+        if (cfg?.enabled) {
+          rt.status = "standby";
+        }
+      }),
+    );
+  }
+
+  async resumeAllForT3Online() {
+    const wasPaused = this.t3Paused;
+    this.t3Paused = false;
+    if (!wasPaused) return;
+    for (const cfg of this.configs.values()) {
+      if (!cfg.enabled) continue;
+      const rt = this._ensureRuntime(cfg.id);
+      rt.crashTimestamps = [];
+      try {
+        await this.start(cfg.id);
+      } catch (err) {
+        this._appendServiceLog(cfg.id, `[t3-hub] failed to resume on T3 online: ${err?.message || err}\n`);
+      }
+    }
+  }
+
   async startAll() {
+    if (this.t3Paused) {
+      for (const cfg of this.configs.values()) {
+        if (cfg.enabled) {
+          const rt = this._ensureRuntime(cfg.id);
+          rt.status = "standby";
+        }
+      }
+      return;
+    }
     for (const cfg of this.configs.values()) {
       if (cfg.enabled) {
         try {

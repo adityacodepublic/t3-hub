@@ -10,6 +10,11 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import {
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  renderWindowsBootTask,
+} from "../src/boot-service.mjs";
 import { assertLoopbackUrl, isPidAlive, writeJsonFile } from "../src/config.mjs";
 import { T3HubDaemon } from "../src/daemon.mjs";
 import { callT3, discoverT3, emitEvent, getHubStatus, useT3Event } from "../src/sdk.mjs";
@@ -467,14 +472,157 @@ useT3Event("thread.run_settled", () => {});
     const uiRes = await fetch("http://127.0.0.1:4100/");
     assert.equal(uiRes.status, 200);
 
-    // 6. On Windows, verify scheduled task uses conhost.exe --headless (no VBScript / wscript.exe).
+    // 6. On Windows, verify scheduled task uses conhost.exe --headless + LogonTrigger (no VBScript / wscript.exe).
     if (process.platform === "win32") {
       const { stdout: xml } = await execFileAsync("schtasks.exe", ["/Query", "/TN", "T3HubDaemon", "/XML"], {
         windowsHide: true,
       });
       assert.match(xml, /conhost\.exe/i);
       assert.match(xml, /--headless/i);
+      assert.match(xml, /<LogonTrigger\b/i);
       assert.doesNotMatch(xml, /wscript|\.vbs/i);
     }
+  });
+
+  it("pauses watchers to standby when T3 Code is offline, resumes when T3 opens, and tracks port changes", async () => {
+    const hubHome = makeTempDir("t3-hub-presence-");
+    const projectDir = makeTempDir("t3-hub-presence-proj-");
+    const runtimeFile = path.join(hubHome, "fake-server-runtime.json");
+    const port = await getFreePort();
+    const hubUrl = `http://127.0.0.1:${port}`;
+
+    const daemon = new T3HubDaemon({
+      hubHome,
+      port,
+      t3RuntimeFile: runtimeFile,
+      followT3: true,
+      t3PresenceIntervalMs: 150,
+    });
+    await daemon.start();
+
+    const watcherScript = path.join(projectDir, "presence-watcher.mjs");
+    fs.writeFileSync(watcherScript, `console.log("alive"); setInterval(() => {}, 60_000);\n`, "utf8");
+
+    const dummyProcs = [];
+    const spawnDummyT3 = () => {
+      const p = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      dummyProcs.push(p);
+      return p;
+    };
+
+    try {
+      // 1. T3 is offline -> registering a watcher puts it in `standby` (not spawned).
+      const regRes = await fetch(`${hubUrl}/services/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: "pw", script: watcherScript }),
+      }).then((r) => r.json());
+      assert.equal(regRes.service.status, "standby");
+      assert.equal(regRes.service.pid, null);
+
+      const h1 = await getHubStatus({ hubUrl, autoStart: false });
+      assert.equal(h1.t3Server.online, false);
+
+      // 2. T3 comes online -> daemon detects live PID & port and starts watcher automatically.
+      const t3Proc1 = spawnDummyT3();
+      writeJsonFile(runtimeFile, {
+        version: 1,
+        pid: t3Proc1.pid,
+        port: 43210,
+        origin: "http://127.0.0.1:43210",
+        startedAt: new Date().toISOString(),
+      });
+
+      const started = await waitFor(async () => {
+        const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+        return s?.status === "running" && s.pid ? s : null;
+      });
+      const firstWatcherPid = started.pid;
+      assert.ok(isPidAlive(firstWatcherPid));
+      const h2 = await getHubStatus({ hubUrl, autoStart: false });
+      assert.equal(h2.t3Server.online, true);
+      assert.equal(h2.t3.mcpUrl, "http://127.0.0.1:43210/mcp");
+
+      // 3. T3 crashes/exits (even with stale runtime file still on disk) -> watcher is killed & enters standby.
+      t3Proc1.kill("SIGKILL");
+      await waitFor(() => !isPidAlive(t3Proc1.pid));
+
+      await waitFor(async () => {
+        const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+        return s?.status === "standby" && s.pid === null;
+      });
+      await waitFor(() => !isPidAlive(firstWatcherPid));
+
+      // 4. T3 restarts on a new port -> daemon updates mcpUrl and automatically resumes watcher.
+      const t3Proc2 = spawnDummyT3();
+      writeJsonFile(runtimeFile, {
+        version: 1,
+        pid: t3Proc2.pid,
+        port: 43211,
+        origin: "http://127.0.0.1:43211",
+        startedAt: new Date().toISOString(),
+      });
+
+      const resumed = await waitFor(async () => {
+        const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+        return s?.status === "running" && s.pid ? s : null;
+      });
+      assert.ok(isPidAlive(resumed.pid));
+      assert.notEqual(resumed.pid, firstWatcherPid);
+      const h3 = await getHubStatus({ hubUrl, autoStart: false });
+      assert.equal(h3.t3.mcpUrl, "http://127.0.0.1:43211/mcp");
+    } finally {
+      for (const p of dummyProcs) {
+        try {
+          p.kill("SIGKILL");
+        } catch {}
+      }
+      await daemon.stop();
+      fs.rmSync(hubHome, { recursive: true, force: true });
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders valid T3-style cross-OS boot service units for Windows, macOS, and Linux", () => {
+    const winXml = renderWindowsBootTask({
+      program: ["C:\\Program Files\\nodejs\\node.exe", "C:\\app\\daemon.mjs"],
+      hubHome: "C:\\Users\\dev\\.t3-hub",
+      port: 4101,
+      userId: "PC\\dev",
+      conhostPath: "C:\\Windows\\System32\\conhost.exe",
+    });
+    assert.match(winXml, /<LogonTrigger>/);
+    assert.match(winXml, /<Interval>PT1M<\/Interval>/);
+    assert.match(winXml, /<MultipleInstancesPolicy>IgnoreNew<\/MultipleInstancesPolicy>/);
+    assert.match(winXml, /<RunLevel>LeastPrivilege<\/RunLevel>/);
+    assert.match(winXml, /conhost\.exe/);
+    assert.match(winXml, /--headless/);
+    assert.doesNotMatch(winXml, /wscript|\.vbs/i);
+
+    const macPlist = renderLaunchdPlist({
+      program: ["/usr/local/bin/node", "/opt/t3-hub/src/daemon.mjs"],
+      hubHome: "/Users/dev/.t3-hub",
+      port: 4101,
+      homeDir: "/Users/dev",
+      environmentPath: "/opt/homebrew/bin:/usr/bin:/bin",
+    });
+    assert.match(macPlist, /<key>RunAtLoad<\/key>\s*<true\/>/);
+    assert.match(macPlist, /<key>KeepAlive<\/key>\s*<true\/>/);
+    assert.match(macPlist, /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/);
+    assert.match(macPlist, /\/opt\/homebrew\/bin/);
+
+    const linuxUnit = renderSystemdUnit({
+      program: ["/usr/bin/node", "/home/dev/100%dir/daemon.mjs"],
+      hubHome: "/home/dev/.t3-hub",
+      port: 4101,
+      logPath: "/home/dev/.t3-hub/boot-service.log",
+    });
+    assert.match(linuxUnit, /Type=simple/);
+    assert.match(linuxUnit, /Restart=always/);
+    assert.match(linuxUnit, /WantedBy=default\.target/);
+    assert.match(linuxUnit, /100%%dir/);
   });
 });

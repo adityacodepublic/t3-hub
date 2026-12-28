@@ -4,7 +4,7 @@
 [![node](https://img.shields.io/node/v/%40gitcodepublic%2Ft3-hub?style=flat-square&color=111)](https://nodejs.org)
 [![license](https://img.shields.io/github/license/adityacodepublic/t3-hub?style=flat-square&color=111)](LICENSE)
 
-Local daemon and SDK sharing one T3 Code OAuth session and live MCP event stream across every script and tool on your machine. Seven pure ESM files (~2,400 lines, 25 kB packed, one runtime dependency: `@modelcontextprotocol/sdk`) running on Node.js 20+ across Windows, macOS, and Linux.
+Local daemon and SDK sharing one T3 Code OAuth session and live MCP event stream across every script and tool on your machine. Eight pure ESM files (~3,200 lines, 33 kB packed, one runtime dependency: `@modelcontextprotocol/sdk`) running on Node.js 20+ across Windows, macOS, and Linux.
 
 T3 Code stops stdio MCP servers when a session disconnects, and built-in Workflows only trigger on timers, webhooks, issues, and pull requests. `t3-hub` stays alive outside T3 Code session cleanup, streams raw T3 MCP events over local SSE, proxies raw T3 MCP tool calls, and keeps watcher scripts stored in any folder running.
 
@@ -40,7 +40,17 @@ npm install @gitcodepublic/t3-hub
 
 ## Quick start
 
-1. Connect `t3-hub` to your local T3 Code server once.
+1. Install the login boot service so `t3-hub` starts quietly on OS login and wakes your watchers whenever T3 Code opens.
+
+```sh
+t3-hub service install
+# Manager:    schtasks   (launchd on macOS, systemd on Linux)
+# Installed:  yes (starts on login)
+# Enabled:    yes
+# Running:    yes
+```
+
+2. Connect `t3-hub` to your local T3 Code server once.
 
 ```sh
 t3-hub auth
@@ -134,12 +144,14 @@ Run `t3-hub --help` for all flags.
 | Command | Behavior |
 | --- | --- |
 | `t3-hub --skill` | Print the bundled agent instructions. |
-| `t3-hub status [--json]` | Show daemon health, OAuth status, event stream mode, and watcher counts. |
+| `t3-hub service <install\|uninstall\|start\|stop\|restart\|status>` | Manage the cross-OS login boot service (`schtasks`, `launchd`, or `systemd --user`). |
+| `t3-hub status [--json]` | Show daemon health, boot service, T3 online/standby state, OAuth, and watchers. |
+| `t3-hub start\|stop\|restart [watcherId]` | Control the hub service (or one watcher when an ID is passed). |
 | `t3-hub auth` | Start local T3 OAuth and print the authorization URL. |
 | `t3-hub discover [--json]` | Query live T3 events and tools from the running server. |
-| `t3-hub ls [--json]` | List registered watchers, PIDs, status, and restart counts. |
+| `t3-hub ls [--json]` | List registered watchers, PIDs, status (`running`, `standby`, `stopped`, `crashed`), and restarts. |
 | `t3-hub add <script> [--id name] [--cmd bin]` | Register and start a watcher script. |
-| `t3-hub start\|stop\|restart\|rm <id>` | Manage a registered watcher. |
+| `t3-hub rm <id>` | Stop and unregister a watcher. |
 | `t3-hub logs <id> [-n 50]` | Print captured stdout and stderr for a watcher. |
 | `t3-hub events [--type a,b] [--replay N]` | Live-tail raw T3 and custom events. |
 | `t3-hub emit <type> [json]` | Emit a custom test event. |
@@ -160,7 +172,8 @@ Use T3 Workflows for durable multi-step pipelines triggered by timers, webhooks,
 
 - **Raw events and live discovery.** `t3-hub` passes T3 Code events and tool results straight through without inventing turn counters or rule engines. Each watcher owns its own state and guards. `t3-hub discover` queries the running server so docs never drift across T3 Code upgrades.
 - **No MCP tool hosting.** Register custom MCP servers directly in T3 Code with `t3_mcp_server_update`.
-- **Cross-OS session escape.** The daemon starts via Windows Task Scheduler with `conhost.exe --headless` (no VBScript and no blank console window), `systemd-run --user --slice=app.slice` on Linux, and detached spawn with `T3CODE_AGENT_SCOPE_UNIT` stripped on macOS.
+- **T3-presence lifecycle.** By default (`T3_HUB_FOLLOW_T3=1`), `t3-hub` monitors `~/.t3/userdata/server-runtime.json` every 3 seconds. Registered watchers start automatically when T3 Code opens (and track T3 port changes), and pause cleanly to `standby` when T3 Code exits.
+- **Cross-OS login boot service.** `t3-hub service install` mirrors T3 Code's own `bootService.ts`: Windows Task Scheduler with `conhost.exe --headless` plus `<LogonTrigger>` and a 1-minute `IgnoreNew` watchdog (no VBScript and no blank console window), `launchd` LaunchAgent on macOS, and `systemd --user` on Linux.
 - **Crash-loop protection.** Managed watchers restart with exponential backoff and pause as `crashed` after 5 exits in 30 seconds until you run `t3-hub restart <id>`.
 - **Loopback only.** Both the daemon (`127.0.0.1:4101`) and T3 client reject non-loopback URLs. State stays in `~/.t3-hub` with `0600` permissions on `t3-oauth.json` on POSIX.
 
@@ -171,6 +184,7 @@ Use T3 Workflows for durable multi-step pipelines triggered by timers, webhooks,
 - `T3_HUB_URL` overrides the full loopback daemon URL for SDK and CLI clients.
 - `T3_MCP_URL` overrides T3 Code `/mcp` detection (default: `~/.t3/userdata/server-runtime.json`).
 - `T3_CLI_PATH` overrides the `t3` binary path used for CLI fallback.
+- `T3_HUB_FOLLOW_T3=0` keeps watchers running even when T3 Code is closed (default follows T3 online/offline presence).
 - `T3_HUB_FOREGROUND=1` keeps `useT3Event` scripts in the foreground.
 
 ## Tests

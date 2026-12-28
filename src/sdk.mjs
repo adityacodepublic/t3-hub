@@ -122,6 +122,7 @@ function getSsePool(opts) {
 
   (async () => {
     let backoffMs = 500;
+    let hasConnectedOnce = false;
     while (!ac.signal.aborted) {
       if (listeners.size === 0) {
         await new Promise((r) => setTimeout(r, 250));
@@ -136,7 +137,7 @@ function getSsePool(opts) {
           });
         } catch (err) {
           if (ac.signal.aborted) return;
-          if (opts.autoStart !== false) {
+          if (!hasConnectedOnce && opts.autoStart !== false) {
             await ensureHubRunning({ port, hubHome, hubUrl });
             res = await fetch(`${hubUrl}/events`, {
               headers: { accept: "text/event-stream" },
@@ -149,6 +150,7 @@ function getSsePool(opts) {
         if (!res.ok || !res.body) {
           throw new Error(`SSE /events HTTP ${res.status}`);
         }
+        hasConnectedOnce = true;
         backoffMs = 500;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();

@@ -9,6 +9,7 @@ import {
   getHubHome,
   getHubPort,
   isPidAlive,
+  readLiveT3Runtime,
 } from "./config.mjs";
 import { ServiceSupervisor } from "./supervisor.mjs";
 import { LocalT3Client } from "./t3-client.mjs";
@@ -22,6 +23,9 @@ function parseArgs(argv) {
     if (a === "--home" && argv[i + 1]) opts.hubHome = argv[++i];
     else if (a === "--port" && argv[i + 1]) opts.port = Number(argv[++i]);
     else if (a === "--t3-mcp-url" && argv[i + 1]) opts.t3McpUrl = argv[++i];
+    else if (a === "--t3-runtime-file" && argv[i + 1]) opts.t3RuntimeFile = argv[++i];
+    else if (a === "--no-follow-t3") opts.followT3 = false;
+    else if (a === "--follow-t3") opts.followT3 = true;
   }
   return opts;
 }
@@ -49,13 +53,31 @@ function sendJson(res, status, data) {
 }
 
 export class T3HubDaemon {
-  constructor({ hubHome, port, t3McpUrl } = {}) {
+  constructor({
+    hubHome,
+    port,
+    t3McpUrl,
+    t3RuntimeFile,
+    followT3,
+    t3PresenceIntervalMs = 3000,
+  } = {}) {
     this.hubHome = getHubHome(hubHome);
     this.port = getHubPort(port);
     this.host = "127.0.0.1";
     this.hubUrl = `http://${this.host}:${this.port}`;
     this.pidFile = path.join(this.hubHome, "hub.pid");
     this.logFile = path.join(this.hubHome, "hub.log");
+
+    this.t3RuntimeFile = t3RuntimeFile;
+    this.t3PresenceIntervalMs = t3PresenceIntervalMs;
+    // Follow T3 Code's online/offline presence by default unless an explicit mock/static t3McpUrl
+    // was supplied (without a runtime file) or T3_HUB_FOLLOW_T3=0 was set.
+    this.followT3 =
+      followT3 !== undefined
+        ? Boolean(followT3)
+        : process.env.T3_HUB_FOLLOW_T3 === "0"
+          ? false
+          : !(Boolean(t3McpUrl) && !t3RuntimeFile);
 
     const resolvedMcpUrl = t3McpUrl
       ? assertLoopbackUrl(t3McpUrl, "t3McpUrl")
@@ -71,10 +93,65 @@ export class T3HubDaemon {
       hubUrl: this.hubUrl,
     });
 
+    this.t3Server = this.followT3
+      ? { online: false, pid: null, origin: null, port: null, mode: "follow-t3" }
+      : { online: true, pid: null, origin: new URL(resolvedMcpUrl).origin, port: Number(new URL(resolvedMcpUrl).port || 3773), mode: "always-on" };
+    this.presenceTimer = null;
+    this.presenceBusy = false;
+
     this.sseClients = new Set(); // { res, types: Set<string> | null }
     this.recentEvents = [];
     this.keepaliveTimer = null;
     this.server = null;
+  }
+
+  async _syncT3Presence() {
+    if (!this.followT3 || this.presenceBusy) return;
+    this.presenceBusy = true;
+    try {
+      const live = readLiveT3Runtime(this.t3RuntimeFile);
+      if (live.online) {
+        const wasOffline = !this.t3Server.online;
+        const portChanged = this.t3.mcpUrl !== live.mcpUrl;
+        this.t3Server = {
+          online: true,
+          pid: live.pid,
+          origin: live.origin,
+          port: live.port,
+          startedAt: live.startedAt,
+          mode: "follow-t3",
+        };
+        if (portChanged) {
+          await this.t3.setMcpUrl(live.mcpUrl);
+          appendLog(this.logFile, `T3 Code detected at ${live.origin} (pid ${live.pid}).`);
+        }
+        if (wasOffline) {
+          appendLog(this.logFile, `T3 Code online (pid ${live.pid}, ${live.origin}); resuming watchers.`);
+          this.t3.reloadAuthFromDisk();
+          this.t3.startEventStream();
+          await this.supervisor.resumeAllForT3Online();
+        }
+      } else {
+        const wasOnline = this.t3Server.online;
+        this.t3Server = {
+          online: false,
+          pid: null,
+          origin: null,
+          port: null,
+          reason: live.reason,
+          mode: "follow-t3",
+        };
+        if (wasOnline || !this.supervisor.t3Paused) {
+          if (wasOnline) {
+            appendLog(this.logFile, `T3 Code offline (${live.reason}); pausing watchers to standby.`);
+          }
+          this.t3.stopEventStream();
+          await this.supervisor.pauseAllForT3Offline();
+        }
+      }
+    } finally {
+      this.presenceBusy = false;
+    }
   }
 
   _broadcastEvent(envelope) {
@@ -101,6 +178,8 @@ export class T3HubDaemon {
       pid: process.pid,
       hubUrl: this.hubUrl,
       hubHome: this.hubHome,
+      followT3: this.followT3,
+      t3Server: this.t3Server,
       t3: this.t3.getStatus(),
       sseSubscribers: this.sseClients.size,
       services: this.supervisor.list(),
@@ -123,7 +202,37 @@ export class T3HubDaemon {
     this.t3.onEvent((envelope) => {
       this._broadcastEvent(envelope);
     });
-    this.t3.startEventStream();
+
+    if (this.followT3) {
+      const initial = readLiveT3Runtime(this.t3RuntimeFile);
+      if (initial.online) {
+        this.t3Server = {
+          online: true,
+          pid: initial.pid,
+          origin: initial.origin,
+          port: initial.port,
+          startedAt: initial.startedAt,
+          mode: "follow-t3",
+        };
+        await this.t3.setMcpUrl(initial.mcpUrl);
+        this.t3.startEventStream();
+      } else {
+        this.supervisor.t3Paused = true;
+        this.t3Server = {
+          online: false,
+          pid: null,
+          origin: null,
+          port: null,
+          reason: initial.reason,
+          mode: "follow-t3",
+        };
+      }
+      this.presenceTimer = setInterval(() => {
+        this._syncT3Presence().catch(() => {});
+      }, this.t3PresenceIntervalMs);
+    } else {
+      this.t3.startEventStream();
+    }
 
     this.keepaliveTimer = setInterval(() => {
       for (const client of this.sseClients) {
@@ -314,6 +423,10 @@ export class T3HubDaemon {
   }
 
   async stop() {
+    if (this.presenceTimer) {
+      clearInterval(this.presenceTimer);
+      this.presenceTimer = null;
+    }
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;

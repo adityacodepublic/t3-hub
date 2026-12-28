@@ -94,22 +94,36 @@ async function launchWindows({ port, hubHome, daemonArgs }) {
   const argsString = argList.map(quoteWinArg).join(" ");
 
   try {
-    const tmpXml = path.join(os.tmpdir(), `t3-hub-task-${process.pid}-${Date.now()}.xml`);
-    const xml = buildWindowsTaskXml({
-      command,
-      args: argsString,
-      description: `T3 Hub local daemon on port ${port} (${hubHome})`,
-    });
-    fs.writeFileSync(tmpXml, xml, "utf16le");
+    // If `t3-hub service install` already registered the logon boot task, run it without overwriting its triggers.
+    let preserveInstalled = false;
     try {
-      await execFileAsync("schtasks.exe", ["/Create", "/TN", taskName, "/XML", tmpXml, "/F"], {
+      const { stdout } = await execFileAsync("schtasks.exe", ["/Query", "/TN", taskName, "/XML"], {
         windowsHide: true,
-        timeout: 6000,
+        timeout: 4000,
       });
-    } finally {
+      if (/<LogonTrigger\b/i.test(stdout) && /conhost\.exe/i.test(stdout)) {
+        preserveInstalled = true;
+      }
+    } catch {}
+
+    if (!preserveInstalled) {
+      const tmpXml = path.join(os.tmpdir(), `t3-hub-task-${process.pid}-${Date.now()}.xml`);
+      const xml = buildWindowsTaskXml({
+        command,
+        args: argsString,
+        description: `T3 Hub local daemon on port ${port} (${hubHome})`,
+      });
+      fs.writeFileSync(tmpXml, xml, "utf16le");
       try {
-        fs.unlinkSync(tmpXml);
-      } catch {}
+        await execFileAsync("schtasks.exe", ["/Create", "/TN", taskName, "/XML", tmpXml, "/F"], {
+          windowsHide: true,
+          timeout: 6000,
+        });
+      } finally {
+        try {
+          fs.unlinkSync(tmpXml);
+        } catch {}
+      }
     }
     await execFileAsync("schtasks.exe", ["/Run", "/TN", taskName], {
       windowsHide: true,

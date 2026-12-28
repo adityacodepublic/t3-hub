@@ -46,13 +46,58 @@ export function getHubUrl(overridePort) {
   return `http://127.0.0.1:${getHubPort()}`;
 }
 
+export function getT3RuntimeFilePath(overrideFile) {
+  if (overrideFile) return path.resolve(overrideFile);
+  const t3Home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
+  return path.join(t3Home, "userdata", "server-runtime.json");
+}
+
+/**
+ * Reads T3 Code's `server-runtime.json` and verifies its `pid` is actually alive.
+ */
+export function readLiveT3Runtime(overrideFile) {
+  const runtimeFile = getT3RuntimeFilePath(overrideFile);
+  if (!fs.existsSync(runtimeFile)) {
+    return { online: false, runtimeFile, reason: "runtime_file_missing" };
+  }
+  try {
+    const info = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
+    const pid = Number(info?.pid);
+    if (!Number.isInteger(pid) || pid <= 0 || !isPidAlive(pid)) {
+      return { online: false, runtimeFile, pid: Number.isInteger(pid) ? pid : null, reason: "pid_not_alive" };
+    }
+    let origin = null;
+    if (typeof info?.origin === "string" && info.origin.trim()) {
+      origin = assertLoopbackUrl(info.origin.trim(), "T3 runtime origin");
+    } else if (Number.isInteger(info?.port) && info.port > 0) {
+      origin = `http://127.0.0.1:${info.port}`;
+    }
+    if (!origin) {
+      return { online: false, runtimeFile, pid, reason: "missing_origin" };
+    }
+    const port = Number(new URL(origin).port || info?.port || 3773);
+    return {
+      online: true,
+      runtimeFile,
+      pid,
+      origin,
+      port,
+      mcpUrl: `${origin}/mcp`,
+      startedAt: info?.startedAt || null,
+    };
+  } catch {
+    return { online: false, runtimeFile, reason: "parse_error" };
+  }
+}
+
 export function detectT3McpUrl() {
   if (process.env.T3_MCP_URL) return assertLoopbackUrl(process.env.T3_MCP_URL, "T3_MCP_URL");
   if (process.env.T3_ACP_MCP_ENDPOINT) {
     return assertLoopbackUrl(process.env.T3_ACP_MCP_ENDPOINT, "T3_ACP_MCP_ENDPOINT");
   }
-  const t3Home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
-  const runtimeFile = path.join(t3Home, "userdata", "server-runtime.json");
+  const live = readLiveT3Runtime();
+  if (live.online && live.mcpUrl) return live.mcpUrl;
+  const runtimeFile = getT3RuntimeFilePath();
   try {
     if (fs.existsSync(runtimeFile)) {
       const info = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
