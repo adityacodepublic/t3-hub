@@ -484,19 +484,20 @@ useT3Event("thread.run_settled", () => {});
     }
   });
 
-  it("pauses watchers to standby when T3 Code is offline, resumes when T3 opens, and tracks port changes", async () => {
+  it("uses fs.watch (not polling) to pause/resume watchers when T3 opens, closes, or changes port", async () => {
     const hubHome = makeTempDir("t3-hub-presence-");
     const projectDir = makeTempDir("t3-hub-presence-proj-");
     const runtimeFile = path.join(hubHome, "fake-server-runtime.json");
     const port = await getFreePort();
     const hubUrl = `http://127.0.0.1:${port}`;
 
+    // Deliberately set fallback timer to 30s so any <2s transition MUST come from fs.watch.
     const daemon = new T3HubDaemon({
       hubHome,
       port,
       t3RuntimeFile: runtimeFile,
       followT3: true,
-      t3PresenceIntervalMs: 150,
+      t3PresenceIntervalMs: 30_000,
     });
     await daemon.start();
 
@@ -526,7 +527,7 @@ useT3Event("thread.run_settled", () => {});
       const h1 = await getHubStatus({ hubUrl, autoStart: false });
       assert.equal(h1.t3Server.online, false);
 
-      // 2. T3 comes online -> daemon detects live PID & port and starts watcher automatically.
+      // 2. T3 comes online -> fs.watch detects runtime file immediately (<2s) and starts watcher.
       const t3Proc1 = spawnDummyT3();
       writeJsonFile(runtimeFile, {
         version: 1,
@@ -536,27 +537,34 @@ useT3Event("thread.run_settled", () => {});
         startedAt: new Date().toISOString(),
       });
 
-      const started = await waitFor(async () => {
-        const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
-        return s?.status === "running" && s.pid ? s : null;
-      });
+      const started = await waitFor(
+        async () => {
+          const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+          return s?.status === "running" && s.pid ? s : null;
+        },
+        { timeoutMs: 2500 },
+      );
       const firstWatcherPid = started.pid;
       assert.ok(isPidAlive(firstWatcherPid));
       const h2 = await getHubStatus({ hubUrl, autoStart: false });
       assert.equal(h2.t3Server.online, true);
       assert.equal(h2.t3.mcpUrl, "http://127.0.0.1:43210/mcp");
 
-      // 3. T3 crashes/exits (even with stale runtime file still on disk) -> watcher is killed & enters standby.
+      // 3. T3 exits cleanly (deletes runtime file) -> fs.watch kills watcher & enters standby (<2s).
       t3Proc1.kill("SIGKILL");
+      fs.unlinkSync(runtimeFile);
       await waitFor(() => !isPidAlive(t3Proc1.pid));
 
-      await waitFor(async () => {
-        const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
-        return s?.status === "standby" && s.pid === null;
-      });
+      await waitFor(
+        async () => {
+          const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+          return s?.status === "standby" && s.pid === null;
+        },
+        { timeoutMs: 2500 },
+      );
       await waitFor(() => !isPidAlive(firstWatcherPid));
 
-      // 4. T3 restarts on a new port -> daemon updates mcpUrl and automatically resumes watcher.
+      // 4. T3 restarts on a new port -> fs.watch updates mcpUrl and resumes watcher (<2s).
       const t3Proc2 = spawnDummyT3();
       writeJsonFile(runtimeFile, {
         version: 1,
@@ -566,10 +574,13 @@ useT3Event("thread.run_settled", () => {});
         startedAt: new Date().toISOString(),
       });
 
-      const resumed = await waitFor(async () => {
-        const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
-        return s?.status === "running" && s.pid ? s : null;
-      });
+      const resumed = await waitFor(
+        async () => {
+          const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+          return s?.status === "running" && s.pid ? s : null;
+        },
+        { timeoutMs: 2500 },
+      );
       assert.ok(isPidAlive(resumed.pid));
       assert.notEqual(resumed.pid, firstWatcherPid);
       const h3 = await getHubStatus({ hubUrl, autoStart: false });

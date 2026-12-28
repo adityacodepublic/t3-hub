@@ -62,6 +62,7 @@ export class LocalT3Client {
     this.pendingOAuth = null;
 
     this.eventListeners = new Set();
+    this.disconnectListeners = new Set();
     this.eventAbort = null;
     this.eventStatus = "idle";
     this.streamMode = "none";
@@ -525,6 +526,19 @@ export class LocalT3Client {
     return () => this.eventListeners.delete(fn);
   }
 
+  onStreamDisconnect(fn) {
+    this.disconnectListeners.add(fn);
+    return () => this.disconnectListeners.delete(fn);
+  }
+
+  _notifyDisconnect(err) {
+    for (const fn of this.disconnectListeners) {
+      try {
+        fn(err);
+      } catch {}
+    }
+  }
+
   async _notifyListeners(envelope) {
     for (const fn of this.eventListeners) {
       try {
@@ -679,6 +693,7 @@ export class LocalT3Client {
       } catch (err) {
         if (signal.aborted) return;
         this.eventStatus = "retrying";
+        this._notifyDisconnect(err);
         await new Promise((r) => setTimeout(r, backoffMs));
         backoffMs = Math.min(backoffMs * 2, 5_000);
       }

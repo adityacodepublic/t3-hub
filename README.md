@@ -172,7 +172,7 @@ Use T3 Workflows for durable multi-step pipelines triggered by timers, webhooks,
 
 - **Raw events and live discovery.** `t3-hub` passes T3 Code events and tool results straight through without inventing turn counters or rule engines. Each watcher owns its own state and guards. `t3-hub discover` queries the running server so docs never drift across T3 Code upgrades.
 - **No MCP tool hosting.** Register custom MCP servers directly in T3 Code with `t3_mcp_server_update`.
-- **T3-presence lifecycle.** By default (`T3_HUB_FOLLOW_T3=1`), `t3-hub` monitors `~/.t3/userdata/server-runtime.json` every 3 seconds. Registered watchers start automatically when T3 Code opens (and track T3 port changes), and pause cleanly to `standby` when T3 Code exits.
+- **T3-presence lifecycle.** By default (`T3_HUB_FOLLOW_T3=1`), `t3-hub` watches `~/.t3/userdata` with non-recursive `fs.watch` plus instant `events/stream` disconnect detection and a 30-second safety sweep. Registered watchers start automatically when T3 Code opens (and track T3 port changes), and pause cleanly to `standby` when T3 Code exits.
 - **Cross-OS login boot service.** `t3-hub service install` mirrors T3 Code's own `bootService.ts`: Windows Task Scheduler with `conhost.exe --headless` plus `<LogonTrigger>` and a 1-minute `IgnoreNew` watchdog (no VBScript and no blank console window), `launchd` LaunchAgent on macOS, and `systemd --user` on Linux.
 - **Crash-loop protection.** Managed watchers restart with exponential backoff and pause as `crashed` after 5 exits in 30 seconds until you run `t3-hub restart <id>`.
 - **Loopback only.** Both the daemon (`127.0.0.1:4101`) and T3 client reject non-loopback URLs. State stays in `~/.t3-hub` with `0600` permissions on `t3-oauth.json` on POSIX.

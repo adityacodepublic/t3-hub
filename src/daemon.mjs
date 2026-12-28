@@ -8,6 +8,7 @@ import {
   ensureDir,
   getHubHome,
   getHubPort,
+  getT3RuntimeFilePath,
   isPidAlive,
   readLiveT3Runtime,
 } from "./config.mjs";
@@ -59,7 +60,7 @@ export class T3HubDaemon {
     t3McpUrl,
     t3RuntimeFile,
     followT3,
-    t3PresenceIntervalMs = 3000,
+    t3PresenceIntervalMs = 30_000,
   } = {}) {
     this.hubHome = getHubHome(hubHome);
     this.port = getHubPort(port);
@@ -97,7 +98,10 @@ export class T3HubDaemon {
       ? { online: false, pid: null, origin: null, port: null, mode: "follow-t3" }
       : { online: true, pid: null, origin: new URL(resolvedMcpUrl).origin, port: Number(new URL(resolvedMcpUrl).port || 3773), mode: "always-on" };
     this.presenceTimer = null;
+    this.presenceDebounceTimer = null;
+    this.runtimeWatcher = null;
     this.presenceBusy = false;
+    this.presencePending = false;
 
     this.sseClients = new Set(); // { res, types: Set<string> | null }
     this.recentEvents = [];
@@ -105,10 +109,50 @@ export class T3HubDaemon {
     this.server = null;
   }
 
+  _schedulePresenceSync(delayMs = 100) {
+    if (!this.followT3) return;
+    if (this.presenceDebounceTimer) clearTimeout(this.presenceDebounceTimer);
+    this.presenceDebounceTimer = setTimeout(() => {
+      this.presenceDebounceTimer = null;
+      this._syncT3Presence().catch(() => {});
+    }, delayMs);
+  }
+
+  _ensureRuntimeDirWatch() {
+    if (!this.followT3 || this.runtimeWatcher) return;
+    const runtimeFile = getT3RuntimeFilePath(this.t3RuntimeFile);
+    const runtimeDir = path.dirname(runtimeFile);
+    const targetName = path.basename(runtimeFile).toLowerCase();
+    if (!fs.existsSync(runtimeDir)) return;
+    try {
+      const watcher = fs.watch(runtimeDir, { persistent: false }, (_eventType, filename) => {
+        if (!filename || String(filename).toLowerCase().includes(targetName)) {
+          this._schedulePresenceSync(100);
+        }
+      });
+      watcher.on("error", () => {
+        try {
+          watcher.close();
+        } catch {}
+        if (this.runtimeWatcher === watcher) {
+          this.runtimeWatcher = null;
+        }
+      });
+      this.runtimeWatcher = watcher;
+    } catch {
+      this.runtimeWatcher = null;
+    }
+  }
+
   async _syncT3Presence() {
-    if (!this.followT3 || this.presenceBusy) return;
+    if (!this.followT3) return;
+    if (this.presenceBusy) {
+      this.presencePending = true;
+      return;
+    }
     this.presenceBusy = true;
     try {
+      this._ensureRuntimeDirWatch();
       const live = readLiveT3Runtime(this.t3RuntimeFile);
       if (live.online) {
         const wasOffline = !this.t3Server.online;
@@ -151,6 +195,10 @@ export class T3HubDaemon {
       }
     } finally {
       this.presenceBusy = false;
+      if (this.presencePending) {
+        this.presencePending = false;
+        this._schedulePresenceSync(50);
+      }
     }
   }
 
@@ -227,6 +275,10 @@ export class T3HubDaemon {
           mode: "follow-t3",
         };
       }
+      this._ensureRuntimeDirWatch();
+      this.t3.onStreamDisconnect(() => {
+        this._schedulePresenceSync(50);
+      });
       this.presenceTimer = setInterval(() => {
         this._syncT3Presence().catch(() => {});
       }, this.t3PresenceIntervalMs);
@@ -423,6 +475,16 @@ export class T3HubDaemon {
   }
 
   async stop() {
+    if (this.runtimeWatcher) {
+      try {
+        this.runtimeWatcher.close();
+      } catch {}
+      this.runtimeWatcher = null;
+    }
+    if (this.presenceDebounceTimer) {
+      clearTimeout(this.presenceDebounceTimer);
+      this.presenceDebounceTimer = null;
+    }
     if (this.presenceTimer) {
       clearInterval(this.presenceTimer);
       this.presenceTimer = null;
