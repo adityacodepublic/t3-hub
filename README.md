@@ -4,9 +4,16 @@
 [![node](https://img.shields.io/node/v/%40gitcodepublic%2Ft3-hub?style=flat-square&color=111)](https://nodejs.org)
 [![license](https://img.shields.io/github/license/adityacodepublic/t3-hub?style=flat-square&color=111)](LICENSE)
 
-Local daemon and SDK sharing one T3 Code OAuth session and live MCP event stream across every script and tool on your machine. Eight pure ESM files (~3,200 lines, 33 kB packed, one runtime dependency: `@modelcontextprotocol/sdk`) running on Node.js 20+ across Windows, macOS, and Linux.
+Hooks, turn reminders, and background scripts for [T3 Code](https://github.com/pingdotgg/t3code) on macOS, Windows, and Linux.
 
-T3 Code stops stdio MCP servers when a session disconnects, and built-in Workflows only trigger on timers, webhooks, issues, and pull requests. `t3-hub` stays alive outside T3 Code session cleanup, streams raw T3 MCP events over local SSE, proxies raw T3 MCP tool calls, and keeps watcher scripts stored in any folder running.
+React to finished turns, agent questions, and pull request wakes from any folder without forking T3 Code, and share one local T3 Code login across all your local tools and MCP servers. Eight pure ESM files (~3,200 lines, 33 kB packed, one runtime dependency: `@modelcontextprotocol/sdk`) running on Node.js 20+.
+
+## What you can build with it
+
+- **Turn reminders and guardrails.** Nudge an agent every N turns to run tests, check `git diff`, or review a checklist across any model provider.
+- **Event-driven automations.** Run local scripts, write logs, or send alerts when a turn ends (`thread.run_settled`), waits for input (`thread.needs_input`), or gets a PR wake (`pr.watch_wake`).
+- **One shared bridge for local tools.** Connect custom MCP servers or sidecar apps (such as `t3-board`) to one local T3 Code OAuth login and live event stream instead of setting up auth in every tool.
+- **Automatic lifecycle.** Watchers start automatically when T3 Code opens and pause cleanly to `standby` when T3 Code closes.
 
 ```text
   T3 Code Server (/mcp)
@@ -16,7 +23,7 @@ T3 Code stops stdio MCP servers when a session disconnects, and built-in Workflo
     ├── GET  /events        ──▶ SSE fan-out to any subscriber
     ├── POST /t3/call       ──▶ proxy any T3 Code MCP tool
     ├── GET  /t3/discover   ──▶ live events/list + tools/list from T3 Code
-    └── process keeper      ──▶ supervises watcher scripts from any folder
+    └── process keeper      ──▶ starts watchers when T3 opens, pauses when T3 closes
             │
             ├── /any/folder/turn-watcher.mjs   (imports @gitcodepublic/t3-hub)
             └── /any/folder/your-mcp-tool/     (registered directly in T3 Code)
