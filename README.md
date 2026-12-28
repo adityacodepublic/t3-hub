@@ -6,7 +6,7 @@
 
 Hooks and background scripts for [T3 Code](https://github.com/pingdotgg/t3code) on macOS, Windows, and Linux.
 
-T3 Code does not have a plugin or hook system. I wanted a way to react to T3 Code events, run my own background automations, and connect separate local projects and tools (like a task board or custom MCP servers) through one shared setup, so I built `t3-hub`.
+> T3 Code does not have a plugin or hook system. I wanted a way to react to T3 Code events, run my own background automations, and connect separate local projects and tools (like a task board or custom MCP servers) through one shared setup, so I built `t3-hub`.
 
 It stays running while T3 Code is open, streams live T3 Code events to your scripts, and lets any local script or MCP server call T3 Code tools through one shared login.
 
