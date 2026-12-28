@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -13,42 +14,127 @@ import {
   readJsonFile,
   resolveT3CliPath,
   writeJsonFile,
-} from "./config.mjs";
+} from "./config.ts";
 
 const EXPIRING_SOON_MS = 3 * 24 * 60 * 60 * 1000;
 const MCP_EVENTS_PROTOCOL_VERSION = "2026-07-28";
-const DEFAULT_FALLBACK_EVENTS = [
-  "thread.run_settled",
-  "thread.needs_input",
-  "thread.input_resolved",
-  "thread.guest_request",
-  "thread.guest_request_resolved",
-  "pr.watch_wake",
-];
 
-function base64Url(buf) {
+export interface HubEventEnvelope<T = Record<string, unknown>> {
+  source: "t3" | "custom";
+  type: string;
+  eventId: string | null;
+  cursor: string | null;
+  receivedAt: string;
+  data: T;
+}
+
+export interface StoredOAuth {
+  accessToken: string;
+  tokenType: string;
+  scope: string | null;
+  expiresAt: string | null;
+  savedAt?: string;
+}
+
+export interface T3ClientStatus {
+  mcpUrl: string;
+  mode: "mcp-oauth" | "cli-fallback";
+  oauthConnected: boolean;
+  authStatus: "valid" | "unauthenticated" | "expired" | "expiring_soon";
+  oauthExpiresAt: string | null;
+  expiresInDays: number | null;
+  authWarning: string | null;
+  eventStreamStatus: string;
+  eventStreamMode: "stream" | "none";
+  subscribedEvents: string[];
+  pendingOAuthUrl: string | null;
+}
+
+export interface T3DiscoverEvent {
+  name: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface T3DiscoverTool {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface T3DiscoverResult {
+  mcpUrl: string;
+  oauthConnected: boolean;
+  upstreamDocsRepo: string;
+  note: string;
+  authWarning?: string | null;
+  events: T3DiscoverEvent[];
+  eventsError?: string;
+  tools: T3DiscoverTool[];
+  toolsError?: string;
+}
+
+export interface SendToThreadInput {
+  threadId: string;
+  message: string;
+  mode?: "auto" | "queue" | "restart";
+  clientRequestId?: string;
+}
+
+export interface SendToThreadResult {
+  delivered: boolean;
+  via: "mcp-oauth" | "cli-fallback";
+  result: unknown;
+}
+
+function base64Url(buf: Buffer): string {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function parseSseJsonMessages(rawText) {
-  const out = [];
+function parseSseJsonMessages(rawText: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
   for (const line of rawText.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue;
     const payload = line.slice(5).trim();
     if (!payload) continue;
     try {
-      out.push(JSON.parse(payload));
+      out.push(JSON.parse(payload) as Record<string, unknown>);
     } catch {}
   }
   return out;
 }
 
 export class LocalT3Client {
+  hubHome: string;
+  hubUrl: string;
+  mcpUrl: string;
+  origin: string;
+  clientName: string;
+  oauthFile: string;
+  auth: StoredOAuth | null;
+  client: Client | null = null;
+  connecting: Promise<Client> | null = null;
+  pendingOAuth: { authorizeUrl: string; callbackUrl: string; server: http.Server } | null = null;
+
+  eventListeners = new Set<(envelope: HubEventEnvelope) => unknown>();
+  disconnectListeners = new Set<(err: unknown) => void>();
+  eventAbort: AbortController | null = null;
+  eventStatus = "idle";
+  streamMode: "stream" | "none" = "none";
+  subscribedEvents: string[] = [];
+  cursors = new Map<string, string>();
+
   constructor({
     hubHome = getHubHome(),
     hubUrl = getHubUrl(),
     mcpUrl = detectT3McpUrl(),
     clientName = "t3-hub",
+  }: {
+    hubHome?: string;
+    hubUrl?: string;
+    mcpUrl?: string;
+    clientName?: string;
   } = {}) {
     this.hubHome = hubHome;
     this.hubUrl = hubUrl;
@@ -56,25 +142,14 @@ export class LocalT3Client {
     this.origin = new URL(this.mcpUrl).origin;
     this.clientName = clientName;
     this.oauthFile = path.join(this.hubHome, "t3-oauth.json");
-    this.auth = readJsonFile(this.oauthFile, null);
-    this.client = null;
-    this.connecting = null;
-    this.pendingOAuth = null;
-
-    this.eventListeners = new Set();
-    this.disconnectListeners = new Set();
-    this.eventAbort = null;
-    this.eventStatus = "idle";
-    this.streamMode = "none";
-    this.subscribedEvents = [];
-    this.cursors = new Map();
+    this.auth = readJsonFile<StoredOAuth | null>(this.oauthFile, null);
   }
 
-  reloadAuthFromDisk() {
-    this.auth = readJsonFile(this.oauthFile, null);
+  reloadAuthFromDisk(): void {
+    this.auth = readJsonFile<StoredOAuth | null>(this.oauthFile, null);
   }
 
-  async setMcpUrl(newUrl) {
+  async setMcpUrl(newUrl: string): Promise<boolean> {
     const normalized = assertLoopbackUrl(newUrl, "T3_MCP_URL");
     if (normalized === this.mcpUrl) return false;
     this.mcpUrl = normalized;
@@ -88,27 +163,27 @@ export class LocalT3Client {
     return true;
   }
 
-  getStatus() {
+  getStatus(): T3ClientStatus {
     const hasToken = Boolean(this.auth?.accessToken);
     const expiresMs = this.auth?.expiresAt ? Date.parse(this.auth.expiresAt) : null;
-    const remainingMs = Number.isFinite(expiresMs) ? expiresMs - Date.now() : null;
+    const remainingMs = expiresMs !== null && Number.isFinite(expiresMs) ? expiresMs - Date.now() : null;
     const expired = remainingMs !== null && remainingMs <= 60_000;
     const expiringSoon =
       hasToken && !expired && remainingMs !== null && remainingMs <= EXPIRING_SOON_MS;
     const expiresInDays =
       remainingMs !== null ? Math.max(0, Math.round((remainingMs / 86_400_000) * 10) / 10) : null;
 
-    let authStatus = "valid";
-    let authWarning = null;
+    let authStatus: T3ClientStatus["authStatus"] = "valid";
+    let authWarning: string | null = null;
     if (!hasToken) {
       authStatus = "unauthenticated";
       authWarning = `Local T3 OAuth is not connected (running in cli-fallback without live MCP events). Run 't3-hub auth' or POST ${this.hubUrl}/api/t3/auth/start and open the returned authorizeUrl.`;
     } else if (expired) {
       authStatus = "expired";
-      authWarning = `Local T3 OAuth token expired on ${this.auth.expiresAt}. Run 't3-hub auth' to re-authorize.`;
+      authWarning = `Local T3 OAuth token expired on ${this.auth?.expiresAt}. Run 't3-hub auth' to re-authorize.`;
     } else if (expiringSoon) {
       authStatus = "expiring_soon";
-      authWarning = `Local T3 OAuth token expires in ${expiresInDays} day(s) (${this.auth.expiresAt}). Run 't3-hub auth' soon.`;
+      authWarning = `Local T3 OAuth token expires in ${expiresInDays} day(s) (${this.auth?.expiresAt}). Run 't3-hub auth' soon.`;
     }
 
     return {
@@ -126,7 +201,7 @@ export class LocalT3Client {
     };
   }
 
-  async startLocalOAuth() {
+  async startLocalOAuth(): Promise<{ authorizeUrl: string; callbackUrl: string; status: string }> {
     if (this.pendingOAuth) {
       return {
         authorizeUrl: this.pendingOAuth.authorizeUrl,
@@ -135,7 +210,6 @@ export class LocalT3Client {
       };
     }
 
-    // Re-detect T3 port in case T3 restarted on a different port.
     this.mcpUrl = detectT3McpUrl();
     this.origin = new URL(this.mcpUrl).origin;
 
@@ -145,14 +219,20 @@ export class LocalT3Client {
         `Could not fetch T3 OAuth metadata from ${this.origin}/.well-known/oauth-authorization-server (${metaRes.status})`,
       );
     }
-    const meta = await metaRes.json();
+    const meta = (await metaRes.json()) as {
+      registration_endpoint: string;
+      authorization_endpoint: string;
+      token_endpoint: string;
+    };
 
-    let resolveCode;
-    let rejectCode;
-    const codePromise = new Promise((resolve, reject) => {
+    let resolveCode!: (code: string) => void;
+    let rejectCode!: (err: Error) => void;
+    const codePromise = new Promise<string>((resolve, reject) => {
       resolveCode = resolve;
       rejectCode = reject;
     });
+
+    const expectedState = base64Url(crypto.randomBytes(16));
 
     const server = http.createServer((req, res) => {
       try {
@@ -183,15 +263,15 @@ export class LocalT3Client {
         );
         resolveCode(code);
       } catch (err) {
-        rejectCode(err);
+        rejectCode(err instanceof Error ? err : new Error(String(err)));
       }
     });
 
-    await new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
     });
-    const addr = server.address();
+    const addr = server.address() as AddressInfo;
     const callbackUrl = `http://127.0.0.1:${addr.port}/callback`;
 
     const regRes = await fetch(meta.registration_endpoint, {
@@ -209,11 +289,10 @@ export class LocalT3Client {
       server.close();
       throw new Error(`T3 OAuth client registration failed (${regRes.status}): ${await regRes.text()}`);
     }
-    const reg = await regRes.json();
+    const reg = (await regRes.json()) as { client_id: string };
 
     const codeVerifier = base64Url(crypto.randomBytes(32));
     const codeChallenge = base64Url(crypto.createHash("sha256").update(codeVerifier).digest());
-    const expectedState = base64Url(crypto.randomBytes(16));
 
     const authUrl = new URL(meta.authorization_endpoint);
     authUrl.searchParams.set("response_type", "code");
@@ -251,7 +330,12 @@ export class LocalT3Client {
         if (!tokRes.ok) {
           throw new Error(`Token exchange failed (${tokRes.status}): ${await tokRes.text()}`);
         }
-        const tok = await tokRes.json();
+        const tok = (await tokRes.json()) as {
+          access_token: string;
+          token_type?: string;
+          scope?: string;
+          expires_in?: number;
+        };
         const expiresAt = tok.expires_in
           ? new Date(Date.now() + Number(tok.expires_in) * 1000).toISOString()
           : null;
@@ -268,7 +352,7 @@ export class LocalT3Client {
         this.startEventStream();
       })
       .catch((err) => {
-        console.error("[t3-hub] OAuth flow ended:", err?.message || err);
+        console.error("[t3-hub] OAuth flow ended:", (err as Error)?.message || err);
       })
       .finally(() => {
         clearTimeout(timeout);
@@ -281,7 +365,7 @@ export class LocalT3Client {
     return { authorizeUrl, callbackUrl, status: "pending" };
   }
 
-  async resetConnection() {
+  async resetConnection(): Promise<void> {
     if (this.client) {
       try {
         await this.client.close();
@@ -290,7 +374,7 @@ export class LocalT3Client {
     }
   }
 
-  async ensureMcpClient() {
+  async ensureMcpClient(): Promise<Client | null> {
     if (!this.auth?.accessToken) return null;
     if (this.auth.expiresAt && Date.now() >= Date.parse(this.auth.expiresAt) - 60_000) {
       return null;
@@ -302,12 +386,12 @@ export class LocalT3Client {
       const transport = new StreamableHTTPClientTransport(new URL(this.mcpUrl), {
         requestInit: {
           headers: {
-            Authorization: `Bearer ${this.auth.accessToken}`,
+            Authorization: `Bearer ${this.auth!.accessToken}`,
           },
         },
       });
       const client = new Client(
-        { name: this.clientName, version: "0.1.0" },
+        { name: this.clientName, version: "0.3.0" },
         { capabilities: {} },
       );
       await client.connect(transport);
@@ -320,11 +404,15 @@ export class LocalT3Client {
     return this.connecting;
   }
 
-  async _rawEventsRpc(method, params = {}, { signal, mcpName } = {}) {
+  private async _rawEventsRpc(
+    method: string,
+    params: Record<string, unknown> = {},
+    { signal, mcpName }: { signal?: AbortSignal; mcpName?: string } = {},
+  ): Promise<Record<string, any>> {
     if (!this.auth?.accessToken) {
       throw new Error("T3 OAuth is not connected. Run 't3-hub auth' first.");
     }
-    const headers = {
+    const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       authorization: `Bearer ${this.auth.accessToken}`,
@@ -343,7 +431,7 @@ export class LocalT3Client {
           "io.modelcontextprotocol/clientCapabilities": {
             extensions: { "io.modelcontextprotocol/events": {} },
           },
-          "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.1.0" },
+          "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.3.0" },
         },
       },
     });
@@ -361,32 +449,27 @@ export class LocalT3Client {
       }
       return {};
     }
-    return JSON.parse(text);
+    return JSON.parse(text) as Record<string, any>;
   }
 
-  async listEvents({ signal } = {}) {
+  async listEvents({ signal }: { signal?: AbortSignal } = {}): Promise<T3DiscoverEvent[]> {
     const res = await this._rawEventsRpc("events/list", {}, { signal });
     if (res?.error) {
       throw new Error(res.error.message || `events/list error (${res.error.code})`);
     }
-    return res?.result?.events || [];
+    return (res?.result?.events || []) as T3DiscoverEvent[];
   }
 
-  async listTools() {
+  async listTools(): Promise<T3DiscoverTool[]> {
     const client = await this.ensureMcpClient();
     if (!client) {
       throw new Error("T3 OAuth is not connected. Run 't3-hub auth' first.");
     }
     const res = await client.listTools();
-    return res?.tools || [];
+    return (res?.tools || []) as unknown as T3DiscoverTool[];
   }
 
-  /**
-   * Live runtime discovery from the running T3 Code server: returns the exact
-   * MCP events and tools supported by the user's installed T3 Code version,
-   * plus the upstream GitHub repo URL as an optional conceptual fallback.
-   */
-  async discover() {
+  async discover(): Promise<T3DiscoverResult> {
     const status = this.getStatus();
     const base = {
       mcpUrl: this.mcpUrl,
@@ -406,32 +489,43 @@ export class LocalT3Client {
     return {
       ...base,
       events: eventsRes.status === "fulfilled" ? eventsRes.value : [],
-      eventsError: eventsRes.status === "rejected" ? String(eventsRes.reason?.message || eventsRes.reason) : undefined,
+      eventsError:
+        eventsRes.status === "rejected"
+          ? String((eventsRes.reason as Error)?.message || eventsRes.reason)
+          : undefined,
       tools: toolsRes.status === "fulfilled" ? toolsRes.value : [],
-      toolsError: toolsRes.status === "rejected" ? String(toolsRes.reason?.message || toolsRes.reason) : undefined,
+      toolsError:
+        toolsRes.status === "rejected"
+          ? String((toolsRes.reason as Error)?.message || toolsRes.reason)
+          : undefined,
     };
   }
 
-  async callMcpTool(name, args = {}) {
+  async callMcpTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
     const client = await this.ensureMcpClient();
     if (!client) return null;
     try {
-      const result = await client.callTool({ name, arguments: args });
+      const result = (await client.callTool({ name, arguments: args })) as {
+        isError?: boolean;
+        structuredContent?: unknown;
+        content?: Array<{ type: string; text?: string }>;
+      };
       if (result.isError) {
         const text =
-          result.content?.map((c) => (c.type === "text" ? c.text : "")).join("\n") ||
+          result.content?.map((c) => (c.type === "text" ? c.text || "" : "")).join("\n") ||
           "T3 MCP tool error";
         throw new Error(text);
       }
       if (result.structuredContent !== undefined) return result.structuredContent;
-      const text = result.content?.map((c) => (c.type === "text" ? c.text : "")).join("\n") || "";
+      const text =
+        result.content?.map((c) => (c.type === "text" ? c.text || "" : "")).join("\n") || "";
       try {
         return JSON.parse(text);
       } catch {
         return { text };
       }
     } catch (err) {
-      if (String(err?.message || "").match(/401|invalid_token|unauthorized/i)) {
+      if (String((err as Error)?.message || "").match(/401|invalid_token|unauthorized/i)) {
         await this.resetConnection();
         return null;
       }
@@ -440,7 +534,12 @@ export class LocalT3Client {
     }
   }
 
-  async sendToThread({ threadId, message, mode = "auto", clientRequestId }) {
+  async sendToThread({
+    threadId,
+    message,
+    mode = "auto",
+    clientRequestId,
+  }: SendToThreadInput): Promise<SendToThreadResult> {
     if (this.auth?.accessToken) {
       try {
         const res = await this.callMcpTool("t3_thread_send", {
@@ -453,7 +552,7 @@ export class LocalT3Client {
           return { delivered: true, via: "mcp-oauth", result: res };
         }
       } catch (err) {
-        const msg = String(err?.message || err);
+        const msg = String((err as Error)?.message || err);
         if (mode === "restart" && /no running turn that can be restarted/i.test(msg)) {
           try {
             const retryRes = await this.callMcpTool("t3_thread_send", {
@@ -467,15 +566,17 @@ export class LocalT3Client {
             }
           } catch {}
         } else {
-          console.error(`[t3-hub] MCP t3_thread_send failed for ${threadId}, falling back to CLI:`, msg);
+          console.error(
+            `[t3-hub] MCP t3_thread_send failed for ${threadId}, falling back to CLI:`,
+            msg,
+          );
         }
       }
     }
 
-    // Cross-OS CLI fallback: pipe message on stdin (`-`) so multiline & special chars are 100% safe.
     const cliPath = resolveT3CliPath();
     const cliArgs = ["thread", "send", threadId, "-", "--json"];
-    const stdout = await new Promise((resolve, reject) => {
+    const stdout = await new Promise<string>((resolve, reject) => {
       const child =
         process.platform === "win32" && /\.cmd$/i.test(cliPath)
           ? spawn("cmd.exe", ["/c", cliPath, ...cliArgs], {
@@ -486,16 +587,16 @@ export class LocalT3Client {
               stdio: ["pipe", "pipe", "pipe"],
               windowsHide: true,
             });
-      const out = [];
-      const err = [];
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
       const timer = setTimeout(() => {
         try {
           child.kill();
         } catch {}
         reject(new Error("t3 thread send timed out after 30s"));
       }, 30_000);
-      child.stdout.on("data", (d) => out.push(d));
-      child.stderr.on("data", (d) => err.push(d));
+      child.stdout?.on("data", (d: Buffer) => out.push(d));
+      child.stderr?.on("data", (d: Buffer) => err.push(d));
       child.on("error", (e) => {
         clearTimeout(timer);
         reject(e);
@@ -509,10 +610,10 @@ export class LocalT3Client {
         }
         resolve(stdoutText);
       });
-      child.stdin.end(message, "utf8");
+      child.stdin?.end(message, "utf8");
     });
 
-    let parsed;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(stdout);
     } catch {
@@ -521,17 +622,17 @@ export class LocalT3Client {
     return { delivered: true, via: "cli-fallback", result: parsed };
   }
 
-  onEvent(fn) {
+  onEvent(fn: (envelope: HubEventEnvelope) => unknown): () => void {
     this.eventListeners.add(fn);
     return () => this.eventListeners.delete(fn);
   }
 
-  onStreamDisconnect(fn) {
+  onStreamDisconnect(fn: (err: unknown) => void): () => void {
     this.disconnectListeners.add(fn);
     return () => this.disconnectListeners.delete(fn);
   }
 
-  _notifyDisconnect(err) {
+  private _notifyDisconnect(err: unknown): void {
     for (const fn of this.disconnectListeners) {
       try {
         fn(err);
@@ -539,29 +640,29 @@ export class LocalT3Client {
     }
   }
 
-  async _notifyListeners(envelope) {
+  private async _notifyListeners(envelope: HubEventEnvelope): Promise<void> {
     for (const fn of this.eventListeners) {
       try {
         await fn(envelope);
       } catch (err) {
-        console.error("[t3-hub] event listener error:", err?.message || err);
+        console.error("[t3-hub] event listener error:", (err as Error)?.message || err);
       }
     }
   }
 
-  startEventStream() {
+  startEventStream(): void {
     if (!this.auth?.accessToken) return;
     if (this.eventAbort) return;
     const ac = new AbortController();
     this.eventAbort = ac;
     this._runStreamsManager(ac.signal).catch((err) => {
       if (!ac.signal.aborted) {
-        console.error("[t3-hub] event stream manager exited:", err?.message || err);
+        console.error("[t3-hub] event stream manager exited:", (err as Error)?.message || err);
       }
     });
   }
 
-  stopEventStream() {
+  stopEventStream(): void {
     if (this.eventAbort) {
       this.eventAbort.abort();
       this.eventAbort = null;
@@ -571,32 +672,43 @@ export class LocalT3Client {
     this.subscribedEvents = [];
   }
 
-  async _discoverEventNames(signal) {
-    try {
-      const listed = await this.listEvents({ signal });
-      const names = listed.map((e) => e?.name).filter((n) => typeof n === "string" && n.length > 0);
-      if (names.length > 0) return names;
-    } catch {}
-    return DEFAULT_FALLBACK_EVENTS;
+  private async _discoverEventNames(signal: AbortSignal): Promise<string[]> {
+    let backoffMs = 1000;
+    while (!signal.aborted) {
+      try {
+        const listed = await this.listEvents({ signal });
+        const names = listed
+          .map((e) => e?.name)
+          .filter((n): n is string => typeof n === "string" && n.length > 0);
+        if (names.length > 0) return names;
+      } catch (err) {
+        if (signal.aborted) return [];
+        this.eventStatus = "retrying";
+        this._notifyDisconnect(err);
+      }
+      await new Promise((r) => setTimeout(r, backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 5_000);
+    }
+    return [];
   }
 
-  async _runStreamsManager(signal) {
+  private async _runStreamsManager(signal: AbortSignal): Promise<void> {
     this.eventStatus = "connecting";
     const names = await this._discoverEventNames(signal);
-    if (signal.aborted) return;
+    if (signal.aborted || names.length === 0) return;
     this.subscribedEvents = names;
     await Promise.all(names.map((name) => this._streamSingleEventType(name, signal)));
   }
 
-  async _streamSingleEventType(name, signal) {
+  private async _streamSingleEventType(name: string, signal: AbortSignal): Promise<void> {
     let backoffMs = 1500;
     while (!signal.aborted) {
       try {
-        const cursor = this.cursors.has(name) ? this.cursors.get(name) : null;
-        const headers = {
+        const cursor = this.cursors.has(name) ? this.cursors.get(name)! : null;
+        const headers: Record<string, string> = {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
-          authorization: `Bearer ${this.auth.accessToken}`,
+          authorization: `Bearer ${this.auth!.accessToken}`,
           "mcp-method": "events/stream",
           "mcp-protocol-version": MCP_EVENTS_PROTOCOL_VERSION,
           "mcp-name": name,
@@ -615,7 +727,7 @@ export class LocalT3Client {
               "io.modelcontextprotocol/clientCapabilities": {
                 extensions: { "io.modelcontextprotocol/events": {} },
               },
-              "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.1.0" },
+              "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.3.0" },
             },
           },
         });
@@ -632,16 +744,11 @@ export class LocalT3Client {
 
         const ct = res.headers.get("content-type") || "";
         if (!ct.includes("text/event-stream") || !res.body) {
-          // Server may have returned a JSON-RPC error (e.g. -32601 on older servers); fallback to poll.
           const text = await res.text().catch(() => "");
-          let parsed = null;
+          let parsed: { error?: { code?: number; message?: string } } | null = null;
           try {
             parsed = JSON.parse(text);
           } catch {}
-          if (parsed?.error?.code === -32601) {
-            await this._pollSingleEventType(name, signal);
-            return;
-          }
           throw new Error(parsed?.error?.message || `Unexpected content-type for events/stream: ${ct}`);
         }
 
@@ -663,7 +770,7 @@ export class LocalT3Client {
             if (!line.startsWith("data:")) continue;
             const raw = line.slice(5).trim();
             if (!raw) continue;
-            let msg;
+            let msg: Record<string, any>;
             try {
               msg = JSON.parse(raw);
             } catch {
@@ -676,12 +783,12 @@ export class LocalT3Client {
             } else if (msg?.method === "notifications/events/event") {
               const p = msg.params || {};
               if (p.cursor) this.cursors.set(name, p.cursor);
-              const payload = p.data ?? p;
+              const payload = (p.data ?? p) as Record<string, unknown>;
               await this._notifyListeners({
                 source: "t3",
-                type: p.name || payload?.type || name,
-                eventId: p.eventId || payload?.id || null,
-                cursor: p.cursor || null,
+                type: (p.name || payload?.type || name) as string,
+                eventId: (p.eventId || payload?.id || null) as string | null,
+                cursor: (p.cursor || null) as string | null,
                 receivedAt: new Date().toISOString(),
                 data: payload,
               });
@@ -697,40 +804,6 @@ export class LocalT3Client {
         await new Promise((r) => setTimeout(r, backoffMs));
         backoffMs = Math.min(backoffMs * 2, 5_000);
       }
-    }
-  }
-
-  async _pollSingleEventType(name, signal) {
-    this.streamMode = "poll";
-    while (!signal.aborted) {
-      try {
-        const cursor = this.cursors.has(name) ? this.cursors.get(name) : null;
-        const res = await this._rawEventsRpc(
-          "events/poll",
-          { name, arguments: { includeSubagentChildren: true }, cursor, maxEvents: 100 },
-          { signal, mcpName: name },
-        );
-        const page = res?.result;
-        if (page?.cursor) this.cursors.set(name, page.cursor);
-        for (const ev of page?.events || []) {
-          const payload = ev.data ?? ev;
-          await this._notifyListeners({
-            source: "t3",
-            type: ev.name || payload?.type || name,
-            eventId: ev.eventId || payload?.id || null,
-            cursor: ev.cursor || page?.cursor || null,
-            receivedAt: new Date().toISOString(),
-            data: payload,
-          });
-        }
-        this.eventStatus = "live";
-      } catch {
-        if (signal.aborted) return;
-        this.eventStatus = "retrying";
-        await new Promise((r) => setTimeout(r, 4000));
-        continue;
-      }
-      await new Promise((r) => setTimeout(r, 2000));
     }
   }
 }

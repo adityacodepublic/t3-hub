@@ -1,8 +1,88 @@
 import path from "node:path";
-import { ensureHubRunning } from "./bootstrap.mjs";
-import { assertLoopbackUrl, getHubHome, getHubPort, getHubUrl } from "./config.mjs";
+import type { BootServiceStatus } from "./boot-service.ts";
+import { ensureHubRunning } from "./bootstrap.ts";
+import { assertLoopbackUrl, getHubHome, getHubUrl } from "./config.ts";
+import type { HubStatus, T3ServerState } from "./daemon.ts";
+import type { ServiceInfo, ServiceStatus } from "./supervisor.ts";
+import type {
+  HubEventEnvelope,
+  SendToThreadInput,
+  SendToThreadResult,
+  T3ClientStatus,
+  T3DiscoverEvent,
+  T3DiscoverResult,
+  T3DiscoverTool,
+} from "./t3-client.ts";
 
-function resolveOptions(opts = {}) {
+export interface StartT3AuthResult {
+  authorizeUrl: string;
+  callbackUrl: string;
+  status: string;
+}
+
+export interface HubClientOptions {
+  port?: number;
+  hubUrl?: string;
+  hubHome?: string;
+  autoStart?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface EnsureServiceOptions extends HubClientOptions {
+  id?: string;
+  cwd?: string;
+  cmd?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  enabled?: boolean;
+  force?: boolean;
+}
+
+export interface UseT3EventOptions extends EnsureServiceOptions {
+  foreground?: boolean;
+  autoRegister?: boolean;
+}
+
+export type UseT3EventHandler<T = Record<string, unknown>> = (
+  data: T,
+  envelope: HubEventEnvelope<T>,
+) => unknown;
+
+export type Unsubscribe = () => void;
+
+export type {
+  BootServiceStatus,
+  HubEventEnvelope,
+  HubStatus,
+  SendToThreadInput,
+  SendToThreadResult,
+  ServiceInfo,
+  ServiceStatus,
+  T3ClientStatus,
+  T3DiscoverEvent,
+  T3DiscoverResult,
+  T3DiscoverTool,
+  T3ServerState,
+};
+
+interface ResolvedHubOptions {
+  port: number;
+  hubUrl: string;
+  hubHome: string;
+}
+
+interface SseSubscription {
+  matches: (eventType: string) => boolean;
+  handler: UseT3EventHandler<any>;
+}
+
+interface SsePool {
+  hubUrl: string;
+  listeners: Set<SseSubscription>;
+  stop: () => void;
+}
+
+function resolveOptions(opts: HubClientOptions = {}): ResolvedHubOptions {
   const hubUrl = opts.hubUrl
     ? assertLoopbackUrl(opts.hubUrl, "hubUrl")
     : opts.port !== undefined
@@ -13,7 +93,10 @@ function resolveOptions(opts = {}) {
   return { port, hubUrl, hubHome };
 }
 
-async function hubFetch(endpoint, { method = "GET", body, ...opts } = {}) {
+async function hubFetch<T = Record<string, any>>(
+  endpoint: string,
+  { method = "GET", body, ...opts }: HubClientOptions & { method?: string; body?: unknown } = {},
+): Promise<T> {
   const { port, hubUrl, hubHome } = resolveOptions(opts);
   const doFetch = () =>
     fetch(`${hubUrl}${endpoint}`, {
@@ -23,39 +106,47 @@ async function hubFetch(endpoint, { method = "GET", body, ...opts } = {}) {
       signal: opts.signal,
     });
 
-  let res;
+  let res: Response;
   try {
     res = await doFetch();
   } catch (err) {
     if (opts.autoStart === false) throw err;
     const ok = await ensureHubRunning({ port, hubHome, hubUrl });
     if (!ok) {
-      throw new Error(`t3-hub daemon could not start at ${hubUrl}: ${err?.message || err}`);
+      throw new Error(`t3-hub daemon could not start at ${hubUrl}: ${(err as Error)?.message || err}`);
     }
     res = await doFetch();
   }
 
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, any>;
   if (!res.ok || data?.ok === false) {
     throw new Error(data?.error || `t3-hub ${method} ${endpoint} failed (${res.status})`);
   }
-  return data;
+  return data as T;
 }
 
-export async function getHubStatus(opts = {}) {
-  return hubFetch("/health", { method: "GET", ...opts });
+/** Fetch daemon health, T3 Code presence, OAuth status, and registered watchers. */
+export async function getHubStatus(opts: HubClientOptions = {}): Promise<HubStatus> {
+  return hubFetch<HubStatus>("/health", { method: "GET", ...opts });
 }
 
-export async function startT3Auth(opts = {}) {
-  return hubFetch("/api/t3/auth/start", { method: "POST", ...opts });
+/** Start the local T3 Code OAuth PKCE flow and return the browser `authorizeUrl`. */
+export async function startT3Auth(opts: HubClientOptions = {}): Promise<StartT3AuthResult> {
+  return hubFetch<StartT3AuthResult>("/api/t3/auth/start", { method: "POST", ...opts });
 }
 
-export async function discoverT3(opts = {}) {
-  return hubFetch("/t3/discover", { method: "GET", ...opts });
+/** Query live `events/list` and `tools/list` from the running T3 Code server. */
+export async function discoverT3(opts: HubClientOptions = {}): Promise<T3DiscoverResult> {
+  return hubFetch<T3DiscoverResult>("/t3/discover", { method: "GET", ...opts });
 }
 
-export async function callT3(name, args = {}, opts = {}) {
-  const res = await hubFetch("/t3/call", {
+/** Invoke any T3 Code MCP tool through the hub's shared local OAuth session. */
+export async function callT3<T = unknown>(
+  name: string,
+  args: Record<string, unknown> = {},
+  opts: HubClientOptions = {},
+): Promise<T> {
+  const res = await hubFetch<{ ok: true; result: T }>("/t3/call", {
     method: "POST",
     body: { name, args },
     ...opts,
@@ -63,16 +154,25 @@ export async function callT3(name, args = {}, opts = {}) {
   return res.result;
 }
 
-export async function sendToThread({ threadId, message, mode = "auto", clientRequestId }, opts = {}) {
-  return hubFetch("/t3/send", {
+/** Send a message to a T3 Code thread (`auto`, `queue`, or `restart`) with CLI fallback when unauthenticated. */
+export async function sendToThread(
+  { threadId, message, mode = "auto", clientRequestId }: SendToThreadInput,
+  opts: HubClientOptions = {},
+): Promise<SendToThreadResult & { ok: true }> {
+  return hubFetch<SendToThreadResult & { ok: true }>("/t3/send", {
     method: "POST",
     body: { threadId, message, mode, ...(clientRequestId ? { clientRequestId } : {}) },
     ...opts,
   });
 }
 
-export async function emitEvent(type, data = {}, opts = {}) {
-  const res = await hubFetch("/events/emit", {
+/** Broadcast a custom event onto the hub SSE stream. */
+export async function emitEvent<T = Record<string, unknown>>(
+  type: string,
+  data: T = {} as T,
+  opts: HubClientOptions = {},
+): Promise<HubEventEnvelope<T>> {
+  const res = await hubFetch<{ ok: true; event: HubEventEnvelope<T> }>("/events/emit", {
     method: "POST",
     body: { type, data },
     ...opts,
@@ -80,9 +180,13 @@ export async function emitEvent(type, data = {}, opts = {}) {
   return res.event;
 }
 
-export async function ensureService(scriptPath, opts = {}) {
+/** Register and start a background watcher script managed by t3-hub from any directory. */
+export async function ensureService(
+  scriptPath: string,
+  opts: EnsureServiceOptions = {},
+): Promise<ServiceInfo> {
   const absScript = path.resolve(opts.cwd || process.cwd(), scriptPath);
-  const res = await hubFetch("/services/register", {
+  const res = await hubFetch<{ ok: true; service: ServiceInfo }>("/services/register", {
     method: "POST",
     body: {
       script: absScript,
@@ -100,14 +204,14 @@ export async function ensureService(scriptPath, opts = {}) {
 }
 
 // Per-process shared SSE connection pool keyed by hubUrl so multiple useT3Event() calls share 1 stream.
-const ssePools = new Map();
+const ssePools = new Map<string, SsePool>();
 
-function getSsePool(opts) {
+function getSsePool(opts: HubClientOptions): SsePool {
   const { port, hubUrl, hubHome } = resolveOptions(opts);
   let pool = ssePools.get(hubUrl);
   if (pool) return pool;
 
-  const listeners = new Set();
+  const listeners = new Set<SseSubscription>();
   const ac = new AbortController();
 
   pool = {
@@ -129,7 +233,7 @@ function getSsePool(opts) {
         continue;
       }
       try {
-        let res;
+        let res: Response;
         try {
           res = await fetch(`${hubUrl}/events`, {
             headers: { accept: "text/event-stream" },
@@ -166,9 +270,9 @@ function getSsePool(opts) {
             if (!line.startsWith("data:")) continue;
             const raw = line.slice(5).trim();
             if (!raw) continue;
-            let envelope;
+            let envelope: HubEventEnvelope;
             try {
-              envelope = JSON.parse(raw);
+              envelope = JSON.parse(raw) as HubEventEnvelope;
             } catch {
               continue;
             }
@@ -177,7 +281,7 @@ function getSsePool(opts) {
               try {
                 await sub.handler(envelope.data, envelope);
               } catch (err) {
-                console.error("[t3-hub] useT3Event handler error:", err?.message || err);
+                console.error("[t3-hub] useT3Event handler error:", (err as Error)?.message || err);
               }
             }
           }
@@ -196,16 +300,17 @@ function getSsePool(opts) {
 let scheduledAutoRegister = false;
 
 /**
- * React useEffect-like subscription to live T3 Code (and custom) events via t3-hub.
+ * Subscribe to a T3 Code event name, an array of event names, `"*"`, or a custom event.
  *
- * - When called in a standalone script run directly (`node watch.mjs`) outside `t3-hub`,
- *   auto-starts `t3-hub`, registers this script so `t3-hub` keeps it alive outside T3's
- *   session kill scope, and exits cleanly.
- * - When running under `t3-hub` (`T3_HUB_MANAGED=1`) or with `{ foreground: true }` /
- *   `T3_HUB_FOREGROUND=1`, stays connected to `t3-hub`'s SSE stream and invokes `handler(data, envelope)`.
- * - Returns an `unsubscribe()` cleanup function.
+ * When run directly as a standalone script (`node watch.mjs`), auto-starts `t3-hub`,
+ * registers the script as a managed background watcher, and exits cleanly.
+ * Pass `{ foreground: true }` or set `T3_HUB_FOREGROUND=1` to stay attached in-process.
  */
-export function useT3Event(typeOrTypes, handler, opts = {}) {
+export function useT3Event<T = Record<string, unknown>>(
+  typeOrTypes: string | readonly string[],
+  handler: UseT3EventHandler<T>,
+  opts: UseT3EventOptions = {},
+): Unsubscribe {
   if (typeof handler !== "function") {
     throw new Error("useT3Event(type, handler) requires a handler function");
   }
@@ -249,7 +354,7 @@ export function useT3Event(typeOrTypes, handler, opts = {}) {
           );
           process.exit(0);
         } catch (err) {
-          console.error(`[t3-hub] Failed to register watcher:`, err?.message || err);
+          console.error(`[t3-hub] Failed to register watcher:`, (err as Error)?.message || err);
           process.exit(1);
         }
       });
@@ -259,10 +364,10 @@ export function useT3Event(typeOrTypes, handler, opts = {}) {
 
   const wanted = Array.isArray(typeOrTypes) ? typeOrTypes : [typeOrTypes || "*"];
   const wantedSet = new Set(wanted.map(String));
-  const matches = (t) => wantedSet.has("*") || wantedSet.has(t);
+  const matches = (t: string): boolean => wantedSet.has("*") || wantedSet.has(t);
 
   const pool = getSsePool(opts);
-  const sub = { matches, handler };
+  const sub: SseSubscription = { matches, handler };
   pool.listeners.add(sub);
 
   return () => {

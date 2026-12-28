@@ -1,16 +1,64 @@
-import { execFile, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { ensureDir, readJsonFile, writeJsonFile } from "./config.mjs";
+import { ensureDir, readJsonFile, writeJsonFile } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 
-const MAX_LOG_BYTES = 1024 * 1024; // 1 MiB cap per service log
+const MAX_LOG_BYTES = 1024 * 1024;
 const CRASH_WINDOW_MS = 30_000;
 const MAX_CRASHES_IN_WINDOW = 5;
 
-function slugifyId(raw) {
+export type ServiceStatus = "running" | "stopped" | "standby" | "restarting" | "crashed";
+
+export interface ServiceConfig {
+  id: string;
+  script: string;
+  cwd: string;
+  cmd: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ServiceInfo extends ServiceConfig {
+  status: ServiceStatus;
+  pid: number | null;
+  startedAt: string | null;
+  restarts: number;
+  lastExitCode: number | null;
+  lastSignal: NodeJS.Signals | null;
+  logFile: string;
+}
+
+export interface RegisterServiceInput {
+  id?: string;
+  script: string;
+  cwd?: string;
+  cmd?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  enabled?: boolean;
+  force?: boolean;
+}
+
+interface ServiceRuntime {
+  child: ChildProcess | null;
+  pid: number | null;
+  status: ServiceStatus;
+  startedAt: string | null;
+  lastExitCode: number | null;
+  lastSignal: NodeJS.Signals | null;
+  restarts: number;
+  crashTimestamps: number[];
+  restartTimer: ReturnType<typeof setTimeout> | null;
+  manualStop: boolean;
+}
+
+function slugifyId(raw: string): string {
   const cleaned = String(raw || "")
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
@@ -19,7 +67,7 @@ function slugifyId(raw) {
   return cleaned || `svc-${Date.now()}`;
 }
 
-export function inferServiceId(scriptPath) {
+export function inferServiceId(scriptPath: string): string {
   const abs = path.resolve(scriptPath);
   const base = path.basename(abs, path.extname(abs));
   if (/^(index|main|watch|watcher|daemon|server)$/i.test(base)) {
@@ -29,7 +77,7 @@ export function inferServiceId(scriptPath) {
   return slugifyId(base);
 }
 
-export function inferCommandForScript(scriptPath, explicitCmd) {
+export function inferCommandForScript(scriptPath: string, explicitCmd?: string): string {
   if (explicitCmd) return explicitCmd;
   const ext = path.extname(scriptPath).toLowerCase();
   if (ext === ".py") return process.platform === "win32" ? "python" : "python3";
@@ -38,7 +86,7 @@ export function inferCommandForScript(scriptPath, explicitCmd) {
   return process.execPath;
 }
 
-async function killProcessTree(child) {
+async function killProcessTree(child: ChildProcess): Promise<void> {
   const pid = child?.pid;
   if (!pid) return;
 
@@ -56,8 +104,7 @@ async function killProcessTree(child) {
     return;
   }
 
-  // POSIX: child was spawned with detached: true so -pid signals the entire process group.
-  const signalGroup = (sig) => {
+  const signalGroup = (sig: NodeJS.Signals): boolean => {
     try {
       process.kill(-pid, sig);
       return true;
@@ -73,7 +120,7 @@ async function killProcessTree(child) {
 
   if (!signalGroup("SIGTERM")) return;
 
-  const exited = await new Promise((resolve) => {
+  const exited = await new Promise<boolean>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve(true);
     const timer = setTimeout(() => resolve(false), 3000);
     child.once("exit", () => {
@@ -88,19 +135,23 @@ async function killProcessTree(child) {
 }
 
 export class ServiceSupervisor {
-  constructor({ hubHome, hubUrl }) {
+  hubHome: string;
+  hubUrl: string;
+  servicesFile: string;
+  logsDir: string;
+  configs = new Map<string, ServiceConfig>();
+  runtimes = new Map<string, ServiceRuntime>();
+  stopping = false;
+  t3Paused = false;
+
+  constructor({ hubHome, hubUrl }: { hubHome: string; hubUrl: string }) {
     this.hubHome = hubHome;
     this.hubUrl = hubUrl;
     this.servicesFile = path.join(hubHome, "services.json");
     this.logsDir = path.join(hubHome, "logs");
     ensureDir(this.logsDir);
 
-    this.configs = new Map();
-    this.runtimes = new Map();
-    this.stopping = false;
-    this.t3Paused = false;
-
-    const saved = readJsonFile(this.servicesFile, []);
+    const saved = readJsonFile<ServiceConfig[]>(this.servicesFile, []);
     for (const item of Array.isArray(saved) ? saved : []) {
       if (item?.id && item?.script) {
         this.configs.set(item.id, item);
@@ -108,15 +159,15 @@ export class ServiceSupervisor {
     }
   }
 
-  _persist() {
+  private _persist(): void {
     writeJsonFile(this.servicesFile, Array.from(this.configs.values()));
   }
 
-  _logPath(id) {
+  private _logPath(id: string): string {
     return path.join(this.logsDir, `${id}.log`);
   }
 
-  _appendServiceLog(id, text) {
+  private _appendServiceLog(id: string, text: string): void {
     const file = this._logPath(id);
     try {
       ensureDir(this.logsDir);
@@ -128,7 +179,7 @@ export class ServiceSupervisor {
     } catch {}
   }
 
-  _ensureRuntime(id) {
+  private _ensureRuntime(id: string): ServiceRuntime {
     let rt = this.runtimes.get(id);
     if (!rt) {
       rt = {
@@ -148,10 +199,10 @@ export class ServiceSupervisor {
     return rt;
   }
 
-  list() {
+  list(): ServiceInfo[] {
     return Array.from(this.configs.values()).map((cfg) => {
       const rt = this.runtimes.get(cfg.id);
-      const status =
+      const status: ServiceStatus =
         this.t3Paused && cfg.enabled && (!rt || rt.status === "stopped" || rt.status === "standby")
           ? "standby"
           : rt?.status || "stopped";
@@ -168,11 +219,19 @@ export class ServiceSupervisor {
     });
   }
 
-  get(id) {
+  get(id: string): ServiceInfo | null {
     return this.list().find((s) => s.id === id) || null;
   }
 
-  async register({ id, script, cwd, cmd, args = [], env = {}, enabled = true }) {
+  async register({
+    id,
+    script,
+    cwd,
+    cmd,
+    args = [],
+    env = {},
+    enabled = true,
+  }: RegisterServiceInput): Promise<ServiceInfo> {
     if (!script || typeof script !== "string") {
       throw new Error("register requires `script` path");
     }
@@ -186,7 +245,7 @@ export class ServiceSupervisor {
 
     const existing = this.configs.get(serviceId);
     const now = new Date().toISOString();
-    const record = {
+    const record: ServiceConfig = {
       id: serviceId,
       script: absScript,
       cwd: absCwd,
@@ -211,10 +270,10 @@ export class ServiceSupervisor {
     } else {
       await this.stop(serviceId);
     }
-    return this.get(serviceId);
+    return this.get(serviceId)!;
   }
 
-  async start(id) {
+  async start(id: string): Promise<ServiceInfo> {
     const cfg = this.configs.get(id);
     if (!cfg) throw new Error(`Unknown service: ${id}`);
 
@@ -224,7 +283,7 @@ export class ServiceSupervisor {
       rt.restartTimer = null;
     }
     if (rt.child && rt.status === "running") {
-      return this.get(id);
+      return this.get(id)!;
     }
 
     if (this.t3Paused) {
@@ -232,7 +291,7 @@ export class ServiceSupervisor {
       cfg.enabled = true;
       this._persist();
       rt.status = "standby";
-      return this.get(id);
+      return this.get(id)!;
     }
 
     rt.manualStop = false;
@@ -244,7 +303,7 @@ export class ServiceSupervisor {
         ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cfg.script, ...cfg.args]
         : [cfg.script, ...cfg.args];
 
-    const childEnv = {
+    const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       ...cfg.env,
       T3_HUB_MANAGED: "1",
@@ -275,8 +334,8 @@ export class ServiceSupervisor {
     rt.status = "running";
     rt.startedAt = new Date().toISOString();
 
-    child.stdout?.on("data", (chunk) => this._appendServiceLog(id, chunk.toString("utf8")));
-    child.stderr?.on("data", (chunk) => this._appendServiceLog(id, chunk.toString("utf8")));
+    child.stdout?.on("data", (chunk: Buffer) => this._appendServiceLog(id, chunk.toString("utf8")));
+    child.stderr?.on("data", (chunk: Buffer) => this._appendServiceLog(id, chunk.toString("utf8")));
 
     child.on("error", (err) => {
       this._appendServiceLog(id, `[${new Date().toISOString()}] [t3-hub] spawn error: ${err.message}\n`);
@@ -322,10 +381,10 @@ export class ServiceSupervisor {
       }, delayMs);
     });
 
-    return this.get(id);
+    return this.get(id)!;
   }
 
-  async stop(id, { disable = false } = {}) {
+  async stop(id: string, { disable = false }: { disable?: boolean } = {}): Promise<ServiceInfo> {
     const cfg = this.configs.get(id);
     if (!cfg) throw new Error(`Unknown service: ${id}`);
 
@@ -346,10 +405,10 @@ export class ServiceSupervisor {
       rt.pid = null;
     }
     rt.status = "stopped";
-    return this.get(id);
+    return this.get(id)!;
   }
 
-  async restart(id) {
+  async restart(id: string): Promise<ServiceInfo> {
     const cfg = this.configs.get(id);
     if (!cfg) throw new Error(`Unknown service: ${id}`);
     const rt = this._ensureRuntime(id);
@@ -358,7 +417,7 @@ export class ServiceSupervisor {
     return this.start(id);
   }
 
-  async remove(id) {
+  async remove(id: string): Promise<{ removed: true; id: string }> {
     if (!this.configs.has(id)) throw new Error(`Unknown service: ${id}`);
     await this.stop(id, { disable: true });
     this.configs.delete(id);
@@ -367,7 +426,7 @@ export class ServiceSupervisor {
     return { removed: true, id };
   }
 
-  readLogs(id, lines = 50) {
+  readLogs(id: string, lines = 50): string {
     const file = this._logPath(id);
     if (!fs.existsSync(file)) return "";
     const text = fs.readFileSync(file, "utf8");
@@ -376,7 +435,7 @@ export class ServiceSupervisor {
     return split.slice(-n).join("\n");
   }
 
-  async pauseAllForT3Offline() {
+  async pauseAllForT3Offline(): Promise<void> {
     if (this.t3Paused) return;
     this.t3Paused = true;
     const ids = Array.from(this.configs.keys());
@@ -390,7 +449,10 @@ export class ServiceSupervisor {
         }
         if (rt.child) {
           const child = rt.child;
-          this._appendServiceLog(id, `[${new Date().toISOString()}] [t3-hub] T3 Code offline; pausing watcher.\n`);
+          this._appendServiceLog(
+            id,
+            `[${new Date().toISOString()}] [t3-hub] T3 Code offline; pausing watcher.\n`,
+          );
           await killProcessTree(child);
           rt.child = null;
           rt.pid = null;
@@ -402,7 +464,7 @@ export class ServiceSupervisor {
     );
   }
 
-  async resumeAllForT3Online() {
+  async resumeAllForT3Online(): Promise<void> {
     const wasPaused = this.t3Paused;
     this.t3Paused = false;
     if (!wasPaused) return;
@@ -413,12 +475,15 @@ export class ServiceSupervisor {
       try {
         await this.start(cfg.id);
       } catch (err) {
-        this._appendServiceLog(cfg.id, `[t3-hub] failed to resume on T3 online: ${err?.message || err}\n`);
+        this._appendServiceLog(
+          cfg.id,
+          `[t3-hub] failed to resume on T3 online: ${(err as Error)?.message || err}\n`,
+        );
       }
     }
   }
 
-  async startAll() {
+  async startAll(): Promise<void> {
     if (this.t3Paused) {
       for (const cfg of this.configs.values()) {
         if (cfg.enabled) {
@@ -433,13 +498,16 @@ export class ServiceSupervisor {
         try {
           await this.start(cfg.id);
         } catch (err) {
-          this._appendServiceLog(cfg.id, `[t3-hub] failed to start on boot: ${err?.message || err}\n`);
+          this._appendServiceLog(
+            cfg.id,
+            `[t3-hub] failed to start on boot: ${(err as Error)?.message || err}\n`,
+          );
         }
       }
     }
   }
 
-  async stopAll() {
+  async stopAll(): Promise<void> {
     this.stopping = true;
     const ids = Array.from(this.configs.keys());
     await Promise.all(

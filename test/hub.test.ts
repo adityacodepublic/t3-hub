@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -14,35 +15,50 @@ import {
   renderLaunchdPlist,
   renderSystemdUnit,
   renderWindowsBootTask,
-} from "../src/boot-service.mjs";
-import { assertLoopbackUrl, isPidAlive, writeJsonFile } from "../src/config.mjs";
-import { T3HubDaemon } from "../src/daemon.mjs";
-import { callT3, discoverT3, emitEvent, getHubStatus, useT3Event } from "../src/sdk.mjs";
+} from "../src/boot-service.ts";
+import { assertLoopbackUrl, isPidAlive, writeJsonFile } from "../src/config.ts";
+import { T3HubDaemon } from "../src/daemon.ts";
+import {
+  type HubEventEnvelope,
+  type HubStatus,
+  type ServiceInfo,
+  type T3DiscoverResult,
+  type Unsubscribe,
+  callT3,
+  discoverT3,
+  emitEvent,
+  getHubStatus,
+  useT3Event,
+} from "../src/sdk.ts";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const SDK_URL = pathToFileURL(path.join(REPO_ROOT, "src", "sdk.mjs")).href;
-const CLI_PATH = path.join(REPO_ROOT, "bin", "t3-hub.mjs");
+const SDK_URL = pathToFileURL(path.join(REPO_ROOT, "dist", "sdk.js")).href;
+const SDK_DTS_PATH = path.join(REPO_ROOT, "dist", "sdk.d.ts");
+const CLI_PATH = path.join(REPO_ROOT, "dist", "cli.js");
 
-async function getFreePort() {
+async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = http.createServer();
     s.listen(0, "127.0.0.1", () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
+      const addr = s.address() as AddressInfo;
+      s.close(() => resolve(addr.port));
     });
     s.on("error", reject);
   });
 }
 
-async function waitFor(fn, { timeoutMs = 8000, intervalMs = 100 } = {}) {
+async function waitFor<T>(
+  fn: () => T | Promise<T>,
+  { timeoutMs = 8000, intervalMs = 100 }: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<NonNullable<T>> {
   const deadline = Date.now() + timeoutMs;
-  let lastErr;
+  let lastErr: unknown;
   while (Date.now() < deadline) {
     try {
       const val = await fn();
-      if (val) return val;
+      if (val) return val as NonNullable<T>;
     } catch (err) {
       lastErr = err;
     }
@@ -51,7 +67,7 @@ async function waitFor(fn, { timeoutMs = 8000, intervalMs = 100 } = {}) {
   throw lastErr || new Error(`Timed out after ${timeoutMs}ms`);
 }
 
-function makeTempDir(prefix) {
+function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
@@ -66,20 +82,24 @@ describe("t3-hub high-signal integration tests", () => {
     await daemon.start();
 
     const hubUrl = `http://127.0.0.1:${port}`;
-    const onlyAlpha = [];
-    const allEvents = [];
-    let unsubAlpha;
-    let unsubAll;
+    const onlyAlpha: Array<{ data: { n: number }; type: string }> = [];
+    const allEvents: Array<{ data: unknown; type: string }> = [];
+    let unsubAlpha: Unsubscribe | undefined;
+    let unsubAll: Unsubscribe | undefined;
 
     try {
-      unsubAlpha = useT3Event(
+      unsubAlpha = useT3Event<{ n: number }>(
         "alpha.ping",
-        (data, env) => onlyAlpha.push({ data, type: env.type }),
+        (data, env) => {
+          onlyAlpha.push({ data, type: env.type });
+        },
         { hubUrl, hubHome, foreground: true, autoStart: false },
       );
       unsubAll = useT3Event(
         "*",
-        (data, env) => allEvents.push({ data, type: env.type }),
+        (data, env) => {
+          allEvents.push({ data, type: env.type });
+        },
         { hubUrl, hubHome, foreground: true, autoStart: false },
       );
 
@@ -105,7 +125,7 @@ describe("t3-hub high-signal integration tests", () => {
         headers: { accept: "text/event-stream" },
         signal: ac.signal,
       });
-      const reader = replayRes.body.getReader();
+      const reader = replayRes.body!.getReader();
       let text = "";
       while ((text.match(/data:/g) || []).length < 2) {
         const { value, done } = await reader.read();
@@ -150,7 +170,6 @@ useT3Event("test.turn", (data) => {
     );
 
     try {
-      // Run watcher script directly as an agent would: it should self-register and exit cleanly.
       const { stderr } = await execFileAsync(process.execPath, [watcherScript], {
         cwd: projectDir,
         env: { ...process.env, T3_HUB_URL: hubUrl, T3_HUB_PORT: String(port), T3_HUB_HOME: hubHome },
@@ -158,22 +177,23 @@ useT3Event("test.turn", (data) => {
       });
       assert.match(stderr, /Registered & running live: id="turn-counter"/);
 
-      // Wait until the supervised child prints its boot line (proving SSE startup).
       await waitFor(async () => {
-        const res = await fetch(`${hubUrl}/services/turn-counter/logs?lines=20`).then((r) => r.json());
+        const res = (await fetch(`${hubUrl}/services/turn-counter/logs?lines=20`).then((r) => r.json())) as {
+          logs?: string;
+        };
         return /watcher-booted/.test(res.logs || "");
       });
 
-      const svcs = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services;
+      const svcs = (
+        (await fetch(`${hubUrl}/services`).then((r) => r.json())) as { services: ServiceInfo[] }
+      ).services;
       assert.equal(svcs.length, 1);
       assert.equal(svcs[0].status, "running");
-      const childPid = svcs[0].pid;
+      const childPid = svcs[0].pid!;
       assert.ok(isPidAlive(childPid));
 
-      // Wait for SSE subscriber count to reflect the background watcher.
       await waitFor(async () => (await getHubStatus({ hubUrl, autoStart: false })).sseSubscribers >= 1);
 
-      // Emit 3 events and prove the external script received and persisted all 3.
       for (let i = 1; i <= 3; i++) {
         await emitEvent("test.turn", { turn: i }, { hubUrl, autoStart: false });
       }
@@ -186,7 +206,7 @@ useT3Event("test.turn", (data) => {
         .readFileSync(outFile, "utf8")
         .trim()
         .split(/\r?\n/)
-        .map((l) => JSON.parse(l));
+        .map((l) => JSON.parse(l) as { count: number; data: { turn: number } });
       assert.deepEqual(
         rows.map((r) => [r.count, r.data.turn]),
         [
@@ -196,8 +216,9 @@ useT3Event("test.turn", (data) => {
         ],
       );
 
-      // Delete service and verify child process is actually terminated.
-      const del = await fetch(`${hubUrl}/services/turn-counter`, { method: "DELETE" }).then((r) => r.json());
+      const del = (await fetch(`${hubUrl}/services/turn-counter`, { method: "DELETE" }).then((r) =>
+        r.json(),
+      )) as { removed: boolean };
       assert.equal(del.removed, true);
       await waitFor(() => !isPidAlive(childPid), { timeoutMs: 5000 });
     } finally {
@@ -219,14 +240,14 @@ useT3Event("thread.run_settled", () => {});
     );
 
     try {
-      const result = await new Promise((resolve) => {
+      const result = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
         const child = spawn(process.execPath, [fakeMcp], {
           stdio: ["pipe", "pipe", "pipe"],
           env: { ...process.env, T3CODE_THREAD_ID: "thread-abc", T3CODE_MCP_SERVER: "1", T3_HUB_MANAGED: "" },
           windowsHide: true,
         });
         let stderr = "";
-        child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+        child.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
         child.on("exit", (code) => resolve({ code, stderr }));
       });
       assert.notEqual(result.code, 0);
@@ -254,24 +275,26 @@ useT3Event("thread.run_settled", () => {});
         body: JSON.stringify({ id: "flappy", script: flappyScript }),
       });
 
-      // Wait for crash-loop detection (1s + 2s + 4s + 8s = ~15s worst case; allow 22s).
       const crashed = await waitFor(
         async () => {
-          const list = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services;
+          const list = (
+            (await fetch(`${hubUrl}/services`).then((r) => r.json())) as { services: ServiceInfo[] }
+          ).services;
           return list.find((s) => s.id === "flappy" && s.status === "crashed");
         },
         { timeoutMs: 25_000, intervalMs: 300 },
       );
       assert.equal(crashed.status, "crashed");
 
-      // Fix the script and manually restart — should recover to "running".
       fs.writeFileSync(flappyScript, `console.log("healthy-now"); setInterval(() => {}, 60_000);\n`, "utf8");
-      const restarted = await fetch(`${hubUrl}/services/flappy/restart`, { method: "POST" }).then((r) =>
+      const restarted = (await fetch(`${hubUrl}/services/flappy/restart`, { method: "POST" }).then((r) =>
         r.json(),
-      );
+      )) as { service: ServiceInfo };
       assert.equal(restarted.service.status, "running");
       await waitFor(async () => {
-        const res = await fetch(`${hubUrl}/services/flappy/logs?lines=20`).then((r) => r.json());
+        const res = (await fetch(`${hubUrl}/services/flappy/logs?lines=20`).then((r) => r.json())) as {
+          logs?: string;
+        };
         return /healthy-now/.test(res.logs || "");
       });
     } finally {
@@ -281,24 +304,23 @@ useT3Event("thread.run_settled", () => {});
     }
   });
 
-  it("streams live SEP-3415 events/stream, discovers tools+events, and proxies callT3 against a mock T3 /mcp server", async () => {
+  it("streams live SEP-3415 events/stream, discovers tools+events, and proxies typed callT3 against a mock T3 /mcp server", async () => {
     const mockPort = await getFreePort();
     const hubPort = await getFreePort();
     const hubHome = makeTempDir("t3-hub-mockt3-");
-    const streamClients = new Map();
-    const receivedToolCalls = [];
+    const streamClients = new Map<string, http.ServerResponse>();
+    const receivedToolCalls: Array<{ threadId: string; message: string; mode?: string }> = [];
 
-    // Mock T3 Code /mcp server implementing SEP-3415 events/list + events/stream + StreamableHTTP MCP tools.
     const mockServer = http.createServer(async (req, res) => {
       if (req.headers.authorization !== "Bearer mock-token-123") {
         res.writeHead(401);
         res.end("Unauthorized");
         return;
       }
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
       const raw = Buffer.concat(chunks).toString("utf8");
-      const body = raw ? JSON.parse(raw) : {};
+      const body = raw ? (JSON.parse(raw) as Record<string, any>) : {};
 
       if (body.method === "events/list") {
         res.writeHead(200, { "content-type": "application/json" });
@@ -315,7 +337,7 @@ useT3Event("thread.run_settled", () => {});
       }
 
       if (body.method === "events/stream") {
-        const eventName = body.params?.name;
+        const eventName = String(body.params?.name || "");
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
@@ -335,7 +357,6 @@ useT3Event("thread.run_settled", () => {});
         return;
       }
 
-      // Standard MCP tools/list & tools/call via official StreamableHTTPServerTransport (stateless).
       const mcp = new McpServer({ name: "mock-t3", version: "1.0.0" });
       mcp.registerTool(
         "t3_thread_send",
@@ -350,7 +371,9 @@ useT3Event("thread.run_settled", () => {});
         async (args) => {
           receivedToolCalls.push(args);
           return {
-            content: [{ type: "text", text: JSON.stringify({ ok: true, runId: "run-mock-42", threadId: args.threadId }) }],
+            content: [
+              { type: "text", text: JSON.stringify({ ok: true, runId: "run-mock-42", threadId: args.threadId }) },
+            ],
           };
         },
       );
@@ -363,7 +386,7 @@ useT3Event("thread.run_settled", () => {});
       });
     });
 
-    await new Promise((resolve) => mockServer.listen(mockPort, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => mockServer.listen(mockPort, "127.0.0.1", resolve));
 
     writeJsonFile(path.join(hubHome, "t3-oauth.json"), {
       accessToken: "mock-token-123",
@@ -379,8 +402,12 @@ useT3Event("thread.run_settled", () => {});
     });
     await daemon.start();
 
-    const receivedEvents = [];
-    let unsub;
+    type MockSettledEvent = { type: string; threadId: string; runId: string; outcome: string };
+    const receivedEvents: Array<{
+      data: MockSettledEvent;
+      envelope: HubEventEnvelope<MockSettledEvent>;
+    }> = [];
+    let unsub: Unsubscribe | undefined;
     try {
       await waitFor(() => streamClients.has("thread.run_settled"));
 
@@ -389,15 +416,16 @@ useT3Event("thread.run_settled", () => {});
       assert.equal(disc.events[0].name, "thread.run_settled");
       assert.ok(disc.tools.some((t) => t.name === "t3_thread_send"));
 
-      unsub = useT3Event(
+      unsub = useT3Event<MockSettledEvent>(
         "thread.run_settled",
-        (data, env) => receivedEvents.push({ data, source: env.source, type: env.type }),
+        (data, env) => {
+          receivedEvents.push({ data, envelope: env });
+        },
         { hubUrl, hubHome, foreground: true, autoStart: false },
       );
       await waitFor(async () => (await getHubStatus({ hubUrl, autoStart: false })).sseSubscribers >= 1);
 
-      // Push a live SEP-3415 event from Mock T3 and verify end-to-end delivery.
-      streamClients.get("thread.run_settled").write(
+      streamClients.get("thread.run_settled")!.write(
         `data: ${JSON.stringify({
           jsonrpc: "2.0",
           method: "notifications/events/event",
@@ -411,12 +439,12 @@ useT3Event("thread.run_settled", () => {});
       );
 
       await waitFor(() => receivedEvents.length === 1);
-      assert.equal(receivedEvents[0].source, "t3");
+      assert.equal(receivedEvents[0].envelope.source, "t3");
       assert.equal(receivedEvents[0].data.threadId, "t-99");
       assert.equal(receivedEvents[0].data.runId, "run-99");
+      assert.equal(receivedEvents[0].data.outcome, "completed");
 
-      // Call t3_thread_send via SDK callT3 and verify round-trip.
-      const sendRes = await callT3(
+      const sendRes = await callT3<{ ok: boolean; runId: string; threadId: string }>(
         "t3_thread_send",
         { threadId: "t-99", message: "checkpoint", mode: "queue" },
         { hubUrl, autoStart: false },
@@ -432,12 +460,21 @@ useT3Event("thread.run_settled", () => {});
         } catch {}
       }
       await daemon.stop();
-      await new Promise((resolve) => mockServer.close(() => resolve()));
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
       fs.rmSync(hubHome, { recursive: true, force: true });
     }
   });
 
-  it("verifies live t3-hub (:4101), live t3-board (:4100), live T3 discover, CLI --skill, and modern Windows task XML", async () => {
+  it("verifies live t3-hub (:4101), live t3-board (:4100), live T3 discover, CLI --skill, emitted .d.ts shapes, and Windows task XML", async () => {
+    // 0. Bundled single-file TypeScript declaration exists in dist/sdk.d.ts with all public shapes inlined.
+    assert.ok(fs.existsSync(SDK_DTS_PATH), "expected dist/sdk.d.ts to be emitted");
+    assert.equal(fs.existsSync(`${SDK_DTS_PATH}.map`), false, "should not emit .d.ts.map files");
+    const sdkDts = fs.readFileSync(SDK_DTS_PATH, "utf8");
+    assert.match(sdkDts, /interface UseT3EventOptions/);
+    assert.match(sdkDts, /interface HubStatus/);
+    assert.match(sdkDts, /interface ServiceInfo/);
+    assert.match(sdkDts, /declare function useT3Event/);
+
     // 1. CLI --skill prints bundled SKILL.md without needing network or hardcoded local paths.
     const { stdout: skillOut } = await execFileAsync(process.execPath, [CLI_PATH, "--skill"]);
     assert.match(skillOut, /t3-hub discover/);
@@ -445,7 +482,7 @@ useT3Event("thread.run_settled", () => {});
     assert.doesNotMatch(skillOut, /D:\\Adu/);
 
     // 2. Live t3-hub (:4101) health & live T3 stream.
-    const hubHealth = await fetch("http://127.0.0.1:4101/health").then((r) => r.json());
+    const hubHealth = (await fetch("http://127.0.0.1:4101/health").then((r) => r.json())) as HubStatus;
     assert.equal(hubHealth.ok, true);
     assert.equal(hubHealth.t3.oauthConnected, true);
     assert.equal(hubHealth.t3.eventStreamStatus, "live");
@@ -453,7 +490,9 @@ useT3Event("thread.run_settled", () => {});
     assert.ok(hubHealth.sseSubscribers >= 1, "expected t3-board to hold a live SSE subscription on t3-hub");
 
     // 3. Live t3-hub discover returns real T3 events + real T3 tools + upstream GitHub fallback.
-    const liveDiscover = await fetch("http://127.0.0.1:4101/t3/discover").then((r) => r.json());
+    const liveDiscover = (await fetch("http://127.0.0.1:4101/t3/discover").then((r) =>
+      r.json(),
+    )) as T3DiscoverResult;
     assert.equal(liveDiscover.upstreamDocsRepo, "https://github.com/pingdotgg/t3code");
     assert.ok(liveDiscover.events.some((e) => e.name === "thread.run_settled"));
     assert.ok(liveDiscover.tools.some((t) => t.name === "t3_thread_send"));
@@ -463,7 +502,11 @@ useT3Event("thread.run_settled", () => {});
     assert.ok(projects && typeof projects === "object");
 
     // 5. Live t3-board (:4100) runs via t3-hub with Inspector UI & Board API healthy.
-    const boardHealth = await fetch("http://127.0.0.1:4100/health").then((r) => r.json());
+    const boardHealth = (await fetch("http://127.0.0.1:4100/health").then((r) => r.json())) as {
+      ok: boolean;
+      globalBoardStream: string;
+      t3: { viaHub: boolean; oauthConnected: boolean; eventStreamMode: string };
+    };
     assert.equal(boardHealth.ok, true);
     assert.equal(boardHealth.globalBoardStream, "live");
     assert.equal(boardHealth.t3.viaHub, true);
@@ -491,7 +534,6 @@ useT3Event("thread.run_settled", () => {});
     const port = await getFreePort();
     const hubUrl = `http://127.0.0.1:${port}`;
 
-    // Deliberately set fallback timer to 30s so any <2s transition MUST come from fs.watch.
     const daemon = new T3HubDaemon({
       hubHome,
       port,
@@ -504,7 +546,7 @@ useT3Event("thread.run_settled", () => {});
     const watcherScript = path.join(projectDir, "presence-watcher.mjs");
     fs.writeFileSync(watcherScript, `console.log("alive"); setInterval(() => {}, 60_000);\n`, "utf8");
 
-    const dummyProcs = [];
+    const dummyProcs: ChildProcess[] = [];
     const spawnDummyT3 = () => {
       const p = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
         stdio: "ignore",
@@ -515,19 +557,17 @@ useT3Event("thread.run_settled", () => {});
     };
 
     try {
-      // 1. T3 is offline -> registering a watcher puts it in `standby` (not spawned).
-      const regRes = await fetch(`${hubUrl}/services/register`, {
+      const regRes = (await fetch(`${hubUrl}/services/register`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id: "pw", script: watcherScript }),
-      }).then((r) => r.json());
+      }).then((r) => r.json())) as { service: ServiceInfo };
       assert.equal(regRes.service.status, "standby");
       assert.equal(regRes.service.pid, null);
 
       const h1 = await getHubStatus({ hubUrl, autoStart: false });
       assert.equal(h1.t3Server.online, false);
 
-      // 2. T3 comes online -> fs.watch detects runtime file immediately (<2s) and starts watcher.
       const t3Proc1 = spawnDummyT3();
       writeJsonFile(runtimeFile, {
         version: 1,
@@ -539,32 +579,34 @@ useT3Event("thread.run_settled", () => {});
 
       const started = await waitFor(
         async () => {
-          const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+          const s = (
+            (await fetch(`${hubUrl}/services`).then((r) => r.json())) as { services: ServiceInfo[] }
+          ).services[0];
           return s?.status === "running" && s.pid ? s : null;
         },
         { timeoutMs: 2500 },
       );
-      const firstWatcherPid = started.pid;
+      const firstWatcherPid = started.pid!;
       assert.ok(isPidAlive(firstWatcherPid));
       const h2 = await getHubStatus({ hubUrl, autoStart: false });
       assert.equal(h2.t3Server.online, true);
       assert.equal(h2.t3.mcpUrl, "http://127.0.0.1:43210/mcp");
 
-      // 3. T3 exits cleanly (deletes runtime file) -> fs.watch kills watcher & enters standby (<2s).
       t3Proc1.kill("SIGKILL");
       fs.unlinkSync(runtimeFile);
-      await waitFor(() => !isPidAlive(t3Proc1.pid));
+      await waitFor(() => !isPidAlive(t3Proc1.pid!));
 
       await waitFor(
         async () => {
-          const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+          const s = (
+            (await fetch(`${hubUrl}/services`).then((r) => r.json())) as { services: ServiceInfo[] }
+          ).services[0];
           return s?.status === "standby" && s.pid === null;
         },
         { timeoutMs: 2500 },
       );
       await waitFor(() => !isPidAlive(firstWatcherPid));
 
-      // 4. T3 restarts on a new port -> fs.watch updates mcpUrl and resumes watcher (<2s).
       const t3Proc2 = spawnDummyT3();
       writeJsonFile(runtimeFile, {
         version: 1,
@@ -576,12 +618,14 @@ useT3Event("thread.run_settled", () => {});
 
       const resumed = await waitFor(
         async () => {
-          const s = (await fetch(`${hubUrl}/services`).then((r) => r.json())).services[0];
+          const s = (
+            (await fetch(`${hubUrl}/services`).then((r) => r.json())) as { services: ServiceInfo[] }
+          ).services[0];
           return s?.status === "running" && s.pid ? s : null;
         },
         { timeoutMs: 2500 },
       );
-      assert.ok(isPidAlive(resumed.pid));
+      assert.ok(isPidAlive(resumed.pid!));
       assert.notEqual(resumed.pid, firstWatcherPid);
       const h3 = await getHubStatus({ hubUrl, autoStart: false });
       assert.equal(h3.t3.mcpUrl, "http://127.0.0.1:43211/mcp");
@@ -599,7 +643,7 @@ useT3Event("thread.run_settled", () => {});
 
   it("renders valid T3-style cross-OS boot service units for Windows, macOS, and Linux", () => {
     const winXml = renderWindowsBootTask({
-      program: ["C:\\Program Files\\nodejs\\node.exe", "C:\\app\\daemon.mjs"],
+      program: ["C:\\Program Files\\nodejs\\node.exe", "C:\\app\\daemon.js"],
       hubHome: "C:\\Users\\dev\\.t3-hub",
       port: 4101,
       userId: "PC\\dev",
@@ -614,7 +658,7 @@ useT3Event("thread.run_settled", () => {});
     assert.doesNotMatch(winXml, /wscript|\.vbs/i);
 
     const macPlist = renderLaunchdPlist({
-      program: ["/usr/local/bin/node", "/opt/t3-hub/src/daemon.mjs"],
+      program: ["/usr/local/bin/node", "/opt/t3-hub/dist/src/daemon.js"],
       hubHome: "/Users/dev/.t3-hub",
       port: 4101,
       homeDir: "/Users/dev",
@@ -626,7 +670,7 @@ useT3Event("thread.run_settled", () => {});
     assert.match(macPlist, /\/opt\/homebrew\/bin/);
 
     const linuxUnit = renderSystemdUnit({
-      program: ["/usr/bin/node", "/home/dev/100%dir/daemon.mjs"],
+      program: ["/usr/bin/node", "/home/dev/100%dir/daemon.js"],
       hubHome: "/home/dev/.t3-hub",
       port: 4101,
       logPath: "/home/dev/.t3-hub/boot-service.log",

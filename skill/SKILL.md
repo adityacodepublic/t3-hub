@@ -25,24 +25,16 @@ For conceptual reading about T3 Code, read [the upstream T3 Code repository](htt
 
 ## Use the SDK
 
-Import the helpers from `@gitcodepublic/t3-hub` in your project.
+Import helpers from `@gitcodepublic/t3-hub`. For exact signatures, option shapes, and return types, read `node_modules/@gitcodepublic/t3-hub/dist/sdk.d.ts`.
 
-```js
-import {
-	useT3Event,
-	callT3,
-	sendToThread,
-	emitEvent,
-	ensureService,
-	discoverT3,
-} from "@gitcodepublic/t3-hub";
-```
-
-- `useT3Event(type, handler, options)` subscribes to a raw T3 event name, an array of event names, or `"*"`. The handler receives `(data, envelope)`. The call returns an unsubscribe function.
-- `callT3(toolName, args)` runs any T3 Code MCP tool through the shared local OAuth session.
-- `sendToThread({ threadId, message, mode, clientRequestId })` calls `t3_thread_send` with `mode` set to `"auto"`, `"queue"`, or `"restart"`. When OAuth is absent, it falls back to `t3 thread send`.
-- `emitEvent(type, data)` broadcasts a custom event to every connected `useT3Event` listener.
+- `useT3Event(type, handler, options)` subscribes to a raw T3 event name, an array of names, `"*"`, or a custom event name. `handler` receives `(data, envelope)`. Returns an unsubscribe function.
+- `callT3(toolName, args, options)` runs any T3 Code MCP tool through the shared local OAuth session.
+- `sendToThread(input, options)` sends a message to a thread (`"auto"`, `"queue"`, or `"restart"`), falling back to `t3 thread send` when OAuth is absent.
+- `emitEvent(type, data, options)` broadcasts a custom event to connected `useT3Event` listeners.
 - `ensureService(scriptPath, options)` registers and starts a background script from any folder.
+- `discoverT3(options)` queries live `events/list` and `tools/list` from the running T3 Code server.
+- `getHubStatus(options)` returns daemon health, T3 presence, OAuth state, and registered watchers.
+- `startT3Auth(options)` starts the local OAuth flow and returns the authorization URL.
 
 ### Process lifecycle rules
 

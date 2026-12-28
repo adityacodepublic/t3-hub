@@ -1,6 +1,6 @@
 {
   "name": "@gitcodepublic/t3-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Hooks and background scripts for T3 Code on mac, windows and linux",
   "type": "module",
   "license": "MIT",
@@ -21,15 +21,16 @@
     "cli"
   ],
   "bin": {
-    "t3-hub": "bin/t3-hub.mjs"
+    "t3-hub": "dist/cli.js"
   },
   "exports": {
-    ".": "./src/sdk.mjs",
-    "./sdk": "./src/sdk.mjs"
+    ".": {
+      "types": "./dist/sdk.d.ts",
+      "default": "./dist/sdk.js"
+    }
   },
   "files": [
-    "bin",
-    "src",
+    "dist",
     "skill",
     "README.md",
     "LICENSE"
@@ -38,13 +39,21 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "start": "node src/daemon.mjs",
-    "test": "node --test test/*.test.mjs"
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/daemon.js",
+    "test": "npm run build && node --test test/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "publishConfig": {
     "access": "public"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsdown": "^0.21.10",
+    "typescript": "^5.8.3"
   }
 }

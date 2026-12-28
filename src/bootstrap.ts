@@ -4,20 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { getHubHome, getHubPort, getHubUrl } from "./config.mjs";
+import { getHubHome, getHubPort, getHubUrl } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DAEMON_PATH = path.join(__dirname, "daemon.mjs");
+const DAEMON_PATH = path.join(__dirname, "daemon.js");
 
-const startingPromises = new Map();
+const startingPromises = new Map<string, Promise<boolean>>();
 
 /**
  * Strips T3 Code session-scoped env vars so OS reapers (especially macOS
  * `reapMacJobs`, which tracks `T3CODE_AGENT_SCOPE_UNIT`) never kill the daemon.
  */
-export function buildCleanDaemonEnv(extraEnv = {}) {
-  const env = { ...process.env, ...extraEnv };
+export function buildCleanDaemonEnv(extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
   delete env.T3CODE_AGENT_SCOPE_UNIT;
   delete env.T3CODE_THREAD_ID;
   delete env.T3CODE_MCP_SERVER;
@@ -28,7 +28,7 @@ export function buildCleanDaemonEnv(extraEnv = {}) {
   return env;
 }
 
-export async function isHubHealthy(hubUrl = getHubUrl(), timeoutMs = 1000) {
+export async function isHubHealthy(hubUrl = getHubUrl(), timeoutMs = 1000): Promise<boolean> {
   try {
     const res = await fetch(`${hubUrl}/health`, { signal: AbortSignal.timeout(timeoutMs) });
     return res.ok;
@@ -37,7 +37,7 @@ export async function isHubHealthy(hubUrl = getHubUrl(), timeoutMs = 1000) {
   }
 }
 
-function escapeXml(text) {
+function escapeXml(text: string): string {
   return String(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -45,13 +45,21 @@ function escapeXml(text) {
     .replace(/"/g, "&quot;");
 }
 
-function quoteWinArg(arg) {
+function quoteWinArg(arg: string): string {
   const s = String(arg);
   if (!/[\s"]/.test(s)) return s;
   return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
-function buildWindowsTaskXml({ command, args, description }) {
+function buildWindowsTaskXml({
+  command,
+  args,
+  description,
+}: {
+  command: string;
+  args: string;
+  description: string;
+}): string {
   return `\uFEFF<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -80,13 +88,17 @@ function buildWindowsTaskXml({ command, args, description }) {
 </Task>`;
 }
 
-async function launchWindows({ port, hubHome, daemonArgs }) {
+interface LaunchParams {
+  port: number;
+  hubHome: string;
+  daemonArgs: string[];
+}
+
+async function launchWindows({ port, hubHome, daemonArgs }: LaunchParams): Promise<void> {
   const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
   const hasConhost = fs.existsSync(conhost);
   const taskName = port === 4101 ? "T3HubDaemon" : `T3HubDaemon_${port}`;
 
-  // Modern, zero-VBScript, zero-console-popup Windows escape out of T3's Kill Job Object:
-  // Windows Task Scheduler runs `conhost.exe --headless node.exe daemon.mjs ...`
   const command = hasConhost ? conhost : process.execPath;
   const argList = hasConhost
     ? ["--headless", process.execPath, DAEMON_PATH, ...daemonArgs]
@@ -94,7 +106,6 @@ async function launchWindows({ port, hubHome, daemonArgs }) {
   const argsString = argList.map(quoteWinArg).join(" ");
 
   try {
-    // If `t3-hub service install` already registered the logon boot task, run it without overwriting its triggers.
     let preserveInstalled = false;
     try {
       const { stdout } = await execFileAsync("schtasks.exe", ["/Query", "/TN", taskName, "/XML"], {
@@ -131,7 +142,6 @@ async function launchWindows({ port, hubHome, daemonArgs }) {
     });
     return;
   } catch {
-    // Fallback if Task Scheduler is restricted on the host: still use conhost --headless + detached.
     const child = spawn(command, argList, {
       detached: true,
       stdio: "ignore",
@@ -142,11 +152,10 @@ async function launchWindows({ port, hubHome, daemonArgs }) {
   }
 }
 
-async function launchLinux({ port, hubHome, daemonArgs }) {
+async function launchLinux({ port, hubHome, daemonArgs }: LaunchParams): Promise<void> {
   const unitName = port === 4101 ? "t3-hub.service" : `t3-hub-${port}.service`;
   const env = buildCleanDaemonEnv({ T3_HUB_HOME: hubHome, T3_HUB_PORT: String(port) });
 
-  // Move outside T3 Code's `app-t3code-agents-*.slice` via a transient systemd user service.
   if (env.XDG_RUNTIME_DIR) {
     try {
       await execFileAsync(
@@ -171,7 +180,6 @@ async function launchLinux({ port, hubHome, daemonArgs }) {
     } catch {}
   }
 
-  // Fallback (containers / WSL / non-systemd Linux).
   const child = spawn(process.execPath, [DAEMON_PATH, ...daemonArgs], {
     detached: true,
     stdio: "ignore",
@@ -180,8 +188,7 @@ async function launchLinux({ port, hubHome, daemonArgs }) {
   child.unref();
 }
 
-function launchDarwin({ port, hubHome, daemonArgs }) {
-  // Stripping T3CODE_AGENT_SCOPE_UNIT prevents T3 Code's macOS reapMacJobs from killing it.
+function launchDarwin({ port, hubHome, daemonArgs }: LaunchParams): void {
   const child = spawn(process.execPath, [DAEMON_PATH, ...daemonArgs], {
     detached: true,
     stdio: "ignore",
@@ -190,7 +197,13 @@ function launchDarwin({ port, hubHome, daemonArgs }) {
   child.unref();
 }
 
-export async function launchDaemonDetached({ port = getHubPort(), hubHome = getHubHome() } = {}) {
+export async function launchDaemonDetached({
+  port = getHubPort(),
+  hubHome = getHubHome(),
+}: {
+  port?: number;
+  hubHome?: string;
+} = {}): Promise<void> {
   const daemonArgs = ["--home", hubHome, "--port", String(port)];
   if (process.env.T3_MCP_URL) {
     daemonArgs.push("--t3-mcp-url", process.env.T3_MCP_URL);
@@ -211,7 +224,12 @@ export async function ensureHubRunning({
   hubHome = getHubHome(),
   hubUrl = getHubUrl(port),
   timeoutMs = 15_000,
-} = {}) {
+}: {
+  port?: number;
+  hubHome?: string;
+  hubUrl?: string;
+  timeoutMs?: number;
+} = {}): Promise<boolean> {
   if (await isHubHealthy(hubUrl)) return true;
 
   if (!startingPromises.has(hubUrl)) {
@@ -228,5 +246,5 @@ export async function ensureHubRunning({
     });
     startingPromises.set(hubUrl, p);
   }
-  return startingPromises.get(hubUrl);
+  return startingPromises.get(hubUrl)!;
 }

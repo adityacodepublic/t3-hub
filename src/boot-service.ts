@@ -4,12 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { ensureDir, getHubHome, getHubPort, getHubUrl } from "./config.mjs";
-import { isHubHealthy } from "./bootstrap.mjs";
+import { ensureHubRunning, isHubHealthy } from "./bootstrap.ts";
+import { ensureDir, getHubHome, getHubPort, getHubUrl } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DAEMON_PATH = path.join(__dirname, "daemon.mjs");
+const DAEMON_PATH = path.join(__dirname, "daemon.js");
 
 export const SERVICE_NAME = "t3-hub";
 export const SYSTEMD_UNIT_FILE = `${SERVICE_NAME}.service`;
@@ -17,63 +17,77 @@ export const LAUNCHD_LABEL = "com.gitcodepublic.t3-hub.service";
 export const LAUNCHD_PLIST_FILE = `${LAUNCHD_LABEL}.plist`;
 export const WINDOWS_TASK_FILE = `${SERVICE_NAME}-task.xml`;
 
-function escapeXmlText(value) {
+export interface BootServiceStatus {
+  kind: "schtasks" | "launchd" | "systemd" | "unsupported";
+  taskName?: string;
+  label?: string;
+  unit?: string;
+  unitPath: string | null;
+  installed: boolean;
+  enabled: boolean;
+  logonTrigger: boolean;
+  running: boolean;
+}
+
+export interface BootServiceOptions {
+  platform?: NodeJS.Platform;
+  hubHome?: string;
+  port?: number;
+  hubUrl?: string;
+}
+
+function escapeXmlText(value: string): string {
   return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-/** Windows paths cannot contain `"`; only backslashes before the closing quote need doubling. */
-function quoteWindowsArgument(value) {
+function quoteWindowsArgument(value: string): string {
   return `"${String(value).replace(/(\\+)$/, "$1$1")}"`;
 }
 
-/** systemd expands `%` specifiers, including in unquoted append-log paths. */
-function escapeSystemdSpecifiers(value) {
+function escapeSystemdSpecifiers(value: string): string {
   return String(value).replaceAll("%", "%%");
 }
 
-function quoteSystemdValue(value) {
+function quoteSystemdValue(value: string): string {
   const escaped = escapeSystemdSpecifiers(value);
   return /[\s"'\\]/.test(escaped)
     ? `"${escaped.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
     : escaped;
 }
 
-/** Whether Task Scheduler's copy of a task is disabled as a whole, not one of its triggers. */
-export function serviceTaskIsDisabled(taskXml) {
+export function serviceTaskIsDisabled(taskXml: string): boolean {
   return /<Settings>[\s\S]*?<\/Settings>/.exec(taskXml)?.[0].includes("<Enabled>false</Enabled>") === true;
 }
 
-/** A task as Task Scheduler should hold it while its service must stay stopped (works without Admin). */
-export function disabledServiceTask(taskXml) {
+export function disabledServiceTask(taskXml: string): string {
   return serviceTaskIsDisabled(taskXml)
     ? taskXml
     : taskXml.replace("  </Settings>", "    <Enabled>false</Enabled>\n  </Settings>");
 }
 
-export function getWindowsTaskName(port = getHubPort()) {
+export function getWindowsTaskName(port = getHubPort()): string {
   return port === 4101 ? "T3HubDaemon" : `T3HubDaemon_${port}`;
 }
 
-export function resolveWindowsUserId() {
+export function resolveWindowsUserId(): string {
   const user = process.env.USERNAME || os.userInfo().username;
   const domain = process.env.USERDOMAIN;
   return domain ? `${domain}\\${user}` : user;
 }
 
-/**
- * Adapted directly from T3 Code's `renderBootServiceTask` (`apps/server/src/cloud/bootService.ts`):
- * - Uses `conhost.exe --headless` so no console window flashes on Windows.
- * - Uses `<LogonTrigger>` plus a 1-minute `<TimeTrigger>` with `IgnoreNew` so crashes recover
- *   automatically without duplicates (since `conhost` always reports exit code 0).
- * - Written as UTF-16LE with BOM (no XML declaration), as `schtasks /Create /XML` expects.
- */
 export function renderWindowsBootTask({
   program,
   hubHome,
   port,
   userId = resolveWindowsUserId(),
   conhostPath = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe"),
-}) {
+}: {
+  program: readonly string[];
+  hubHome: string;
+  port: number;
+  userId?: string;
+  conhostPath?: string;
+}): string {
   const args = [...program, "--home", hubHome, "--port", String(port)]
     .map(quoteWindowsArgument)
     .join(" ");
@@ -119,9 +133,6 @@ export function renderWindowsBootTask({
   ].join("\n");
 }
 
-/**
- * Adapted directly from T3 Code's `renderBootServicePlist` (`apps/server/src/cloud/bootService.ts`).
- */
 export function renderLaunchdPlist({
   program,
   hubHome,
@@ -130,9 +141,17 @@ export function renderLaunchdPlist({
   environmentPath = process.env.PATH || "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
   logPath = path.join(hubHome, "boot-service.log"),
   label = LAUNCHD_LABEL,
-}) {
+}: {
+  program: readonly string[];
+  hubHome: string;
+  port: number;
+  homeDir?: string;
+  environmentPath?: string;
+  logPath?: string;
+  label?: string;
+}): string {
   const fullProgram = [...program, "--home", hubHome, "--port", String(port)];
-  const envEntries = {
+  const envEntries: Record<string, string> = {
     PATH: environmentPath,
     T3_HUB_HOME: hubHome,
     T3_HUB_PORT: String(port),
@@ -177,15 +196,17 @@ export function renderLaunchdPlist({
   ].join("\n");
 }
 
-/**
- * Adapted directly from T3 Code's `renderBootServiceUnit` (`apps/server/src/cloud/bootService.ts`).
- */
 export function renderSystemdUnit({
   program,
   hubHome,
   port,
   logPath = path.join(hubHome, "boot-service.log"),
-}) {
+}: {
+  program: readonly string[];
+  hubHome: string;
+  port: number;
+  logPath?: string;
+}): string {
   const fullProgram = [...program, "--home", hubHome, "--port", String(port)];
   return [
     "[Unit]",
@@ -217,13 +238,14 @@ export function getBootServiceUnitPath({
   hubHome = getHubHome(),
   homeDir = os.homedir(),
   xdgConfigHome = process.env.XDG_CONFIG_HOME || "",
-} = {}) {
-  if (platform === "win32") {
-    return path.join(hubHome, WINDOWS_TASK_FILE);
-  }
-  if (platform === "darwin") {
-    return path.join(homeDir, "Library", "LaunchAgents", LAUNCHD_PLIST_FILE);
-  }
+}: {
+  platform?: NodeJS.Platform;
+  hubHome?: string;
+  homeDir?: string;
+  xdgConfigHome?: string;
+} = {}): string | null {
+  if (platform === "win32") return path.join(hubHome, WINDOWS_TASK_FILE);
+  if (platform === "darwin") return path.join(homeDir, "Library", "LaunchAgents", LAUNCHD_PLIST_FILE);
   if (platform === "linux") {
     const cfg = path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(homeDir, ".config");
     return path.join(cfg, "systemd", "user", SYSTEMD_UNIT_FILE);
@@ -231,17 +253,23 @@ export function getBootServiceUnitPath({
   return null;
 }
 
-async function runCmd(command, args, { optional = false, timeout = 15_000 } = {}) {
+async function runCmd(
+  command: string,
+  args: string[],
+  { optional = false, timeout = 15_000 }: { optional?: boolean; timeout?: number } = {},
+): Promise<{ stdout: string; stderr: string; failed?: boolean }> {
   try {
-    return await execFileAsync(command, args, { windowsHide: true, timeout });
+    const res = await execFileAsync(command, args, { windowsHide: true, timeout });
+    return { stdout: res.stdout, stderr: res.stderr };
   } catch (err) {
-    if (optional) return { stdout: err?.stdout || "", stderr: err?.stderr || "", failed: true };
-    const detail = String(err?.stderr || err?.stdout || err?.message || err).trim();
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    if (optional) return { stdout: e?.stdout || "", stderr: e?.stderr || "", failed: true };
+    const detail = String(e?.stderr || e?.stdout || e?.message || err).trim();
     throw new Error(`${command} ${args.join(" ")} failed: ${detail}`);
   }
 }
 
-async function waitForHealth(hubUrl, wantHealthy, timeoutMs = 10_000) {
+async function waitForHealth(hubUrl: string, wantHealthy: boolean, timeoutMs = 10_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ok = await isHubHealthy(hubUrl, 600);
@@ -251,7 +279,7 @@ async function waitForHealth(hubUrl, wantHealthy, timeoutMs = 10_000) {
   return false;
 }
 
-async function shutdownDaemonHttp(hubUrl) {
+async function shutdownDaemonHttp(hubUrl: string): Promise<void> {
   try {
     await fetch(`${hubUrl}/shutdown`, { method: "POST", signal: AbortSignal.timeout(2000) });
   } catch {}
@@ -262,7 +290,7 @@ export async function getBootServiceStatus({
   hubHome = getHubHome(),
   port = getHubPort(),
   hubUrl = getHubUrl(port),
-} = {}) {
+}: BootServiceOptions = {}): Promise<BootServiceStatus> {
   const unitPath = getBootServiceUnitPath({ platform, hubHome });
   const running = await isHubHealthy(hubUrl);
 
@@ -273,15 +301,7 @@ export async function getBootServiceStatus({
     const installed = !q.failed && /<Task\b/i.test(q.stdout || "");
     const enabled = installed && !serviceTaskIsDisabled(q.stdout || "");
     const logonTrigger = installed && /<LogonTrigger\b/i.test(q.stdout || "");
-    return {
-      kind: "schtasks",
-      taskName,
-      unitPath,
-      installed,
-      enabled,
-      logonTrigger,
-      running,
-    };
+    return { kind: "schtasks", taskName, unitPath, installed, enabled, logonTrigger, running };
   }
 
   if (platform === "darwin") {
@@ -302,16 +322,15 @@ export async function getBootServiceStatus({
 
   if (platform === "linux") {
     const installed = Boolean(unitPath && fs.existsSync(unitPath));
-    const en = await runCmd("systemctl", ["--user", "is-enabled", SYSTEMD_UNIT_FILE], {
-      optional: true,
-    });
+    const en = await runCmd("systemctl", ["--user", "is-enabled", SYSTEMD_UNIT_FILE], { optional: true });
+    const isEnabled = !en.failed && String(en.stdout || "").trim() === "enabled";
     return {
       kind: "systemd",
       unit: SYSTEMD_UNIT_FILE,
       unitPath,
       installed,
-      enabled: !en.failed && String(en.stdout || "").trim() === "enabled",
-      logonTrigger: !en.failed && String(en.stdout || "").trim() === "enabled",
+      enabled: isEnabled,
+      logonTrigger: isEnabled,
       running,
     };
   }
@@ -323,7 +342,7 @@ export async function installBootService({
   hubHome = getHubHome(),
   port = getHubPort(),
   hubUrl = getHubUrl(port),
-} = {}) {
+}: BootServiceOptions = {}): Promise<BootServiceStatus> {
   const platform = process.platform;
   const program = [process.execPath, DAEMON_PATH];
   const unitPath = getBootServiceUnitPath({ platform, hubHome });
@@ -369,19 +388,20 @@ export async function installBootService({
     await waitForHealth(hubUrl, true, 12_000);
     return getBootServiceStatus({ platform, hubHome, port, hubUrl });
   }
+
+  throw new Error(`Unsupported platform: ${platform}`);
 }
 
 export async function startBootService({
   hubHome = getHubHome(),
   port = getHubPort(),
   hubUrl = getHubUrl(port),
-} = {}) {
+}: BootServiceOptions = {}): Promise<BootServiceStatus> {
   const platform = process.platform;
   const st = await getBootServiceStatus({ platform, hubHome, port, hubUrl });
 
-  if (platform === "win32" && st.installed) {
+  if (platform === "win32" && st.installed && st.taskName) {
     const schtasks = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "schtasks.exe");
-    // Re-registering the saved enabled XML re-enables the task without requiring Administrator privileges.
     if (st.unitPath && fs.existsSync(st.unitPath)) {
       await runCmd(schtasks, ["/Create", "/XML", st.unitPath, "/TN", st.taskName, "/F"]);
     }
@@ -389,7 +409,7 @@ export async function startBootService({
     await waitForHealth(hubUrl, true, 12_000);
     return getBootServiceStatus({ platform, hubHome, port, hubUrl });
   }
-  if (platform === "darwin" && st.installed) {
+  if (platform === "darwin" && st.installed && st.unitPath) {
     const uid = typeof process.getuid === "function" ? process.getuid() : 0;
     const domain = `gui/${uid}`;
     const target = `${domain}/${LAUNCHD_LABEL}`;
@@ -406,8 +426,6 @@ export async function startBootService({
     return getBootServiceStatus({ platform, hubHome, port, hubUrl });
   }
 
-  // Not installed as a boot service yet: start on-demand via bootstrap.
-  const { ensureHubRunning } = await import("./bootstrap.mjs");
   await ensureHubRunning({ port, hubHome, hubUrl });
   return getBootServiceStatus({ platform, hubHome, port, hubUrl });
 }
@@ -416,14 +434,13 @@ export async function stopBootService({
   hubHome = getHubHome(),
   port = getHubPort(),
   hubUrl = getHubUrl(port),
-} = {}) {
+}: BootServiceOptions = {}): Promise<BootServiceStatus> {
   const platform = process.platform;
   const st = await getBootServiceStatus({ platform, hubHome, port, hubUrl });
 
   if (platform === "win32") {
     const schtasks = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "schtasks.exe");
-    if (st.installed && st.unitPath && fs.existsSync(st.unitPath)) {
-      // Disable by re-registering XML with <Enabled>false</Enabled> (no Admin needed, stops 1m trigger).
+    if (st.installed && st.taskName && st.unitPath && fs.existsSync(st.unitPath)) {
       const rawBuf = fs.readFileSync(st.unitPath);
       const xml =
         rawBuf[0] === 0xff && rawBuf[1] === 0xfe
@@ -443,7 +460,7 @@ export async function stopBootService({
     }
     await shutdownDaemonHttp(hubUrl);
     await waitForHealth(hubUrl, false, 6000);
-    if (st.installed) {
+    if (st.installed && st.taskName) {
       await runCmd(schtasks, ["/End", "/TN", st.taskName], { optional: true });
     }
     return getBootServiceStatus({ platform, hubHome, port, hubUrl });
@@ -473,7 +490,7 @@ export async function stopBootService({
   return getBootServiceStatus({ platform, hubHome, port, hubUrl });
 }
 
-export async function restartBootService(opts = {}) {
+export async function restartBootService(opts: BootServiceOptions = {}): Promise<BootServiceStatus> {
   await stopBootService(opts);
   return startBootService(opts);
 }
@@ -482,13 +499,13 @@ export async function uninstallBootService({
   hubHome = getHubHome(),
   port = getHubPort(),
   hubUrl = getHubUrl(port),
-} = {}) {
+}: BootServiceOptions = {}): Promise<BootServiceStatus> {
   const platform = process.platform;
   const st = await stopBootService({ hubHome, port, hubUrl });
 
   if (platform === "win32") {
     const schtasks = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "schtasks.exe");
-    if (st.installed) {
+    if (st.installed && st.taskName) {
       await runCmd(schtasks, ["/Delete", "/TN", st.taskName, "/F"], { optional: true });
     }
     if (st.unitPath && fs.existsSync(st.unitPath)) {

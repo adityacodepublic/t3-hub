@@ -107,14 +107,18 @@ If a project needs custom MCP tools, build a normal MCP server in that project f
 
 ## SDK
 
+TypeScript declarations are bundled (see [src/sdk.ts](src/sdk.ts)).
+
 | Export | What it does |
 | --- | --- |
 | `useT3Event(type, handler, options)` | Subscribe to a T3 event name, an array of names, or `"*"`. Returns an unsubscribe function. |
-| `callT3(toolName, args)` | Call any T3 Code MCP tool using the shared OAuth session. |
-| `sendToThread({ threadId, message, mode })` | Send a message to a thread (`"auto"`, `"queue"`, or `"restart"`) with CLI fallback. |
-| `emitEvent(type, data)` | Broadcast a custom event to connected listeners. |
+| `callT3(toolName, args, options)` | Call any T3 Code MCP tool using the shared OAuth session. |
+| `sendToThread(input, options)` | Send a message to a thread (`"auto"`, `"queue"`, or `"restart"`) with CLI fallback. |
+| `emitEvent(type, data, options)` | Broadcast a custom event to connected listeners. |
 | `ensureService(scriptPath, options)` | Register and start a background script from any folder. |
-| `discoverT3()` | Fetch live events and tools from the running T3 Code server. |
+| `discoverT3(options)` | Fetch live events and tools from the running T3 Code server. |
+| `getHubStatus(options)` | Fetch daemon health, T3 presence, OAuth status, and watchers. |
+| `startT3Auth(options)` | Start local T3 Code OAuth and return the authorization URL. |
 
 ## CLI
 

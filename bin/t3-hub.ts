@@ -3,22 +3,45 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  type BootServiceStatus,
   getBootServiceStatus,
   installBootService,
   restartBootService,
   startBootService,
   stopBootService,
   uninstallBootService,
-} from "../src/boot-service.mjs";
-import { ensureHubRunning, isHubHealthy } from "../src/bootstrap.mjs";
-import { getHubHome, getHubPort, getHubUrl } from "../src/config.mjs";
+} from "../src/boot-service.ts";
+import { ensureHubRunning, isHubHealthy } from "../src/bootstrap.ts";
+import { getHubHome, getHubPort, getHubUrl } from "../src/config.ts";
+import type { HubStatus } from "../src/daemon.ts";
+import type { StartT3AuthResult } from "../src/sdk.ts";
+import type { ServiceInfo } from "../src/supervisor.ts";
+import type { T3DiscoverResult } from "../src/t3-client.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Bundled CLI lives at <pkg>/dist/cli.js
 const PKG_ROOT = path.resolve(__dirname, "..");
-const PKG_JSON = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8"));
+const PKG_JSON = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")) as {
+  version: string;
+};
 const SKILL_PATH = path.join(PKG_ROOT, "skill", "SKILL.md");
 
-function printHelp() {
+interface ParsedFlags {
+  json?: boolean;
+  skill?: boolean;
+  version?: boolean;
+  help?: boolean;
+  id?: string;
+  cmd?: string;
+  cwd?: string;
+  type?: string;
+  replay?: string;
+  n?: string;
+  lines?: string;
+  [key: string]: string | boolean | undefined;
+}
+
+function printHelp(): void {
   console.log(`t3-hub v${PKG_JSON.version} — shared local T3 Code event stream, OAuth bridge, and watcher keeper
 
 Usage:
@@ -42,10 +65,14 @@ Usage:
 `);
 }
 
-function parseFlags(argv) {
-  const flags = {};
-  const positionals = [];
-  let passthrough = [];
+function parseFlags(argv: string[]): {
+  flags: ParsedFlags;
+  positionals: string[];
+  passthrough: string[];
+} {
+  const flags: ParsedFlags = {};
+  const positionals: string[] = [];
+  let passthrough: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") {
@@ -74,7 +101,14 @@ function parseFlags(argv) {
   return { flags, positionals, passthrough };
 }
 
-async function api(endpoint, { method = "GET", body, autoStart = true } = {}) {
+async function api<T = Record<string, any>>(
+  endpoint: string,
+  {
+    method = "GET",
+    body,
+    autoStart = true,
+  }: { method?: string; body?: unknown; autoStart?: boolean } = {},
+): Promise<T> {
   const port = getHubPort();
   const hubHome = getHubHome();
   const hubUrl = getHubUrl(port);
@@ -86,7 +120,7 @@ async function api(endpoint, { method = "GET", body, autoStart = true } = {}) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 
-  let res;
+  let res: Response;
   try {
     res = await run();
   } catch (err) {
@@ -95,14 +129,14 @@ async function api(endpoint, { method = "GET", body, autoStart = true } = {}) {
     if (!started) throw new Error(`Could not start t3-hub daemon at ${hubUrl}`);
     res = await run();
   }
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, any>;
   if (!res.ok || data?.ok === false) {
     throw new Error(data?.error || `HTTP ${res.status} on ${method} ${endpoint}`);
   }
-  return data;
+  return data as T;
 }
 
-function formatServiceStatus(st) {
+function formatServiceStatus(st: BootServiceStatus): string {
   const lines = [
     `Manager:    ${st.kind}`,
     `Installed:  ${st.installed ? "yes" : "no"}${st.logonTrigger ? " (starts on login)" : ""}`,
@@ -113,10 +147,10 @@ function formatServiceStatus(st) {
   return lines.join("\n");
 }
 
-async function main() {
+async function main(): Promise<void> {
   const { flags, positionals, passthrough } = parseFlags(process.argv.slice(2));
 
-  if (flags.skill || positionals[0] === "skill") {
+  if (flags.skill) {
     process.stdout.write(fs.readFileSync(SKILL_PATH, "utf8"));
     return;
   }
@@ -142,10 +176,12 @@ async function main() {
         const out = { ok: false, running: false, hubUrl, hubHome, bootService: boot };
         if (flags.json) return console.log(JSON.stringify(out, null, 2));
         console.log(`Hub:        stopped (${hubUrl})`);
-        console.log(`Boot svc:   ${boot.installed ? `${boot.kind} (${boot.enabled ? "enabled" : "disabled"})` : "not installed (run 't3-hub service install')"}`);
+        console.log(
+          `Boot svc:   ${boot.installed ? `${boot.kind} (${boot.enabled ? "enabled" : "disabled"})` : "not installed (run 't3-hub service install')"}`,
+        );
         return;
       }
-      const data = await api("/health", { autoStart: false });
+      const data = await api<HubStatus>("/health", { autoStart: false });
       const merged = { ...data, bootService: boot };
       if (flags.json) return console.log(JSON.stringify(merged, null, 2));
       const t3Srv = data.t3Server?.online
@@ -155,19 +191,27 @@ async function main() {
       const standbyCount = data.services.filter((s) => s.status === "standby").length;
       console.log(`Hub:        ${data.hubUrl} (pid ${data.pid})`);
       console.log(`Home:       ${data.hubHome}`);
-      console.log(`Boot svc:   ${boot.installed ? `${boot.kind} (${boot.enabled ? "enabled" : "disabled"}${boot.logonTrigger ? ", starts on login" : ""})` : "not installed (run 't3-hub service install')"}`);
+      console.log(
+        `Boot svc:   ${boot.installed ? `${boot.kind} (${boot.enabled ? "enabled" : "disabled"}${boot.logonTrigger ? ", starts on login" : ""})` : "not installed (run 't3-hub service install')"}`,
+      );
       console.log(`T3 Server:  ${t3Srv}`);
       console.log(`T3 MCP:     ${data.t3.mcpUrl}`);
-      console.log(`T3 Auth:    ${data.t3.authStatus} (${data.t3.mode})${data.t3.expiresInDays != null ? ` — expires in ${data.t3.expiresInDays}d` : ""}`);
-      console.log(`T3 Events:  ${data.t3.eventStreamStatus} (${data.t3.eventStreamMode}, ${data.t3.subscribedEvents.length} types)`);
-      console.log(`Watchers:   ${data.services.length} registered (${runningCount} running${standbyCount ? `, ${standbyCount} standby` : ""})`);
+      console.log(
+        `T3 Auth:    ${data.t3.authStatus} (${data.t3.mode})${data.t3.expiresInDays != null ? ` — expires in ${data.t3.expiresInDays}d` : ""}`,
+      );
+      console.log(
+        `T3 Events:  ${data.t3.eventStreamStatus} (${data.t3.eventStreamMode}, ${data.t3.subscribedEvents.length} types)`,
+      );
+      console.log(
+        `Watchers:   ${data.services.length} registered (${runningCount} running${standbyCount ? `, ${standbyCount} standby` : ""})`,
+      );
       if (data.t3.authWarning) console.log(`Warning:    ${data.t3.authWarning}`);
       return;
     }
 
     case "service": {
       const sub = positionals[1] || "status";
-      let result;
+      let result: BootServiceStatus;
       if (sub === "install") result = await installBootService({ hubHome, port, hubUrl });
       else if (sub === "uninstall") result = await uninstallBootService({ hubHome, port, hubUrl });
       else if (sub === "start") result = await startBootService({ hubHome, port, hubUrl });
@@ -181,7 +225,7 @@ async function main() {
     }
 
     case "auth": {
-      const data = await api("/api/t3/auth/start", { method: "POST" });
+      const data = await api<StartT3AuthResult>("/api/t3/auth/start", { method: "POST" });
       if (flags.json) return console.log(JSON.stringify(data, null, 2));
       console.log("Open this URL in your browser to connect t3-hub to your local T3 Code server:");
       console.log(data.authorizeUrl);
@@ -189,7 +233,7 @@ async function main() {
     }
 
     case "discover": {
-      const data = await api("/t3/discover");
+      const data = await api<T3DiscoverResult>("/t3/discover");
       if (flags.json) return console.log(JSON.stringify(data, null, 2));
       console.log(`T3 MCP URL: ${data.mcpUrl}`);
       console.log(`Upstream docs (optional conceptual fallback): ${data.upstreamDocsRepo}`);
@@ -209,9 +253,8 @@ async function main() {
       return;
     }
 
-    case "ls":
-    case "list": {
-      const data = await api("/services");
+    case "ls": {
+      const data = await api<{ ok: true; services: ServiceInfo[] }>("/services");
       if (flags.json) return console.log(JSON.stringify(data.services, null, 2));
       if (data.services.length === 0) {
         console.log("No registered watchers.");
@@ -227,9 +270,11 @@ async function main() {
 
     case "add": {
       const script = positionals[1];
-      if (!script) throw new Error("Usage: t3-hub add <script> [--id <name>] [--cmd <runtime>] [--cwd <dir>]");
+      if (!script) {
+        throw new Error("Usage: t3-hub add <script> [--id <name>] [--cmd <runtime>] [--cwd <dir>]");
+      }
       const absScript = path.resolve(flags.cwd || process.cwd(), script);
-      const data = await api("/services/register", {
+      const data = await api<{ ok: true; service: ServiceInfo }>("/services/register", {
         method: "POST",
         body: {
           script: absScript,
@@ -262,17 +307,22 @@ async function main() {
         console.log(formatServiceStatus(result));
         return;
       }
-      const data = await api(`/services/${encodeURIComponent(id)}/${cmd}`, { method: "POST" });
+      const data = await api<{ ok: true; service: ServiceInfo }>(
+        `/services/${encodeURIComponent(id)}/${cmd}`,
+        { method: "POST" },
+      );
       if (flags.json) return console.log(JSON.stringify(data.service, null, 2));
       console.log(`${data.service.id}: ${data.service.status} (pid=${data.service.pid ?? "-"})`);
       return;
     }
 
-    case "rm":
-    case "remove": {
+    case "rm": {
       const id = positionals[1];
       if (!id) throw new Error("Usage: t3-hub rm <id>");
-      const data = await api(`/services/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const data = await api<{ ok: true; removed: true; id: string }>(
+        `/services/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+      );
       if (flags.json) return console.log(JSON.stringify(data, null, 2));
       console.log(`Removed "${id}".`);
       return;
@@ -282,7 +332,9 @@ async function main() {
       const id = positionals[1];
       if (!id) throw new Error("Usage: t3-hub logs <id> [-n <lines>]");
       const lines = Number(flags.n || flags.lines || 50);
-      const data = await api(`/services/${encodeURIComponent(id)}/logs?lines=${lines}`);
+      const data = await api<{ ok: true; id: string; logs: string }>(
+        `/services/${encodeURIComponent(id)}/logs?lines=${lines}`,
+      );
       if (flags.json) return console.log(JSON.stringify(data, null, 2));
       process.stdout.write(data.logs ? `${data.logs}\n` : "(no logs yet)\n");
       return;
@@ -318,7 +370,10 @@ async function main() {
       const type = positionals[1];
       if (!type) throw new Error("Usage: t3-hub emit <type> [jsonData]");
       const data = positionals[2] ? JSON.parse(positionals[2]) : {};
-      const out = await api("/events/emit", { method: "POST", body: { type, data } });
+      const out = await api<{ ok: true; event: unknown }>("/events/emit", {
+        method: "POST",
+        body: { type, data },
+      });
       console.log(JSON.stringify(out.event, null, 2));
       return;
     }
@@ -327,24 +382,12 @@ async function main() {
       const toolName = positionals[1];
       if (!toolName) throw new Error("Usage: t3-hub call <toolName> [jsonArgs]");
       const args = positionals[2] ? JSON.parse(positionals[2]) : {};
-      const out = await api("/t3/call", { method: "POST", body: { name: toolName, args } });
+      const out = await api<{ ok: true; result: unknown }>("/t3/call", {
+        method: "POST",
+        body: { name: toolName, args },
+      });
       console.log(JSON.stringify(out.result, null, 2));
       return;
-    }
-
-    case "daemon": {
-      const sub = positionals[1];
-      if (sub === "start") {
-        const result = await startBootService({ hubHome, port, hubUrl });
-        console.log(formatServiceStatus(result));
-        return;
-      }
-      if (sub === "stop") {
-        const result = await stopBootService({ hubHome, port, hubUrl });
-        console.log(formatServiceStatus(result));
-        return;
-      }
-      throw new Error("Usage: t3-hub daemon start|stop");
     }
 
     default:
@@ -353,6 +396,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err?.message || err);
+  console.error((err as Error)?.message || err);
   process.exit(1);
 });
