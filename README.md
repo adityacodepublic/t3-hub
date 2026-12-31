@@ -101,6 +101,14 @@ If a project needs custom MCP tools, build a normal MCP server in that project f
 
 ## How it works
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/adityacodepublic/t3-hub/main/docs/images/architecture-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/adityacodepublic/t3-hub/main/docs/images/architecture-light.png">
+    <img src="https://raw.githubusercontent.com/adityacodepublic/t3-hub/main/docs/images/architecture-light.png" alt="t3-hub architecture diagram" width="100%">
+  </picture>
+</p>
+
 - **Follows T3 Code automatically.** Watchers start when T3 Code opens and pause to `standby` when T3 Code closes. Set `T3_HUB_FOLLOW_T3=0` to keep watchers running without T3 Code.
 - **Raw T3 events and tools.** Passes raw T3 Code events and tool responses straight through to your scripts.
 - **Local only.** Runs strictly on loopback (`127.0.0.1:4101`), with state in `~/.t3-hub`.
