@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ensureHubRunning, isHubHealthy } from "./bootstrap.ts";
-import { ensureDir, getHubHome, getHubPort, getHubUrl } from "./config.ts";
+import { ensureDir, getHubHome, getHubPort, getHubUrl, resolveStableExecPath } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -344,7 +344,7 @@ export async function installBootService({
   hubUrl = getHubUrl(port),
 }: BootServiceOptions = {}): Promise<BootServiceStatus> {
   const platform = process.platform;
-  const program = [process.execPath, DAEMON_PATH];
+  const program = [resolveStableExecPath(), DAEMON_PATH];
   const unitPath = getBootServiceUnitPath({ platform, hubHome });
   if (!unitPath) {
     throw new Error(`Boot service supports Windows, macOS, and Linux (current: ${platform}).`);

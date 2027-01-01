@@ -202,6 +202,14 @@ export function writeJsonFile(
   }
 }
 
+export function resolveStableExecPath(execPath = process.execPath): string {
+  try {
+    return fs.realpathSync(execPath);
+  } catch {
+    return execPath;
+  }
+}
+
 export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {

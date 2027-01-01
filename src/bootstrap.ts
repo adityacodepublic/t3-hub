@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { getHubHome, getHubPort, getHubUrl } from "./config.ts";
+import { getHubHome, getHubPort, getHubUrl, resolveStableExecPath } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -98,10 +98,11 @@ async function launchWindows({ port, hubHome, daemonArgs }: LaunchParams): Promi
   const conhost = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "conhost.exe");
   const hasConhost = fs.existsSync(conhost);
   const taskName = port === 4101 ? "T3HubDaemon" : `T3HubDaemon_${port}`;
+  const nodePath = resolveStableExecPath();
 
-  const command = hasConhost ? conhost : process.execPath;
+  const command = hasConhost ? conhost : nodePath;
   const argList = hasConhost
-    ? ["--headless", process.execPath, DAEMON_PATH, ...daemonArgs]
+    ? ["--headless", nodePath, DAEMON_PATH, ...daemonArgs]
     : [DAEMON_PATH, ...daemonArgs];
   const argsString = argList.map(quoteWinArg).join(" ");
 
@@ -155,6 +156,7 @@ async function launchWindows({ port, hubHome, daemonArgs }: LaunchParams): Promi
 async function launchLinux({ port, hubHome, daemonArgs }: LaunchParams): Promise<void> {
   const unitName = port === 4101 ? "t3-hub.service" : `t3-hub-${port}.service`;
   const env = buildCleanDaemonEnv({ T3_HUB_HOME: hubHome, T3_HUB_PORT: String(port) });
+  const nodePath = resolveStableExecPath();
 
   if (env.XDG_RUNTIME_DIR) {
     try {
@@ -170,7 +172,7 @@ async function launchLinux({ port, hubHome, daemonArgs }: LaunchParams): Promise
           `--setenv=T3_HUB_HOME=${hubHome}`,
           `--setenv=T3_HUB_PORT=${port}`,
           "--",
-          process.execPath,
+          nodePath,
           DAEMON_PATH,
           ...daemonArgs,
         ],
@@ -180,7 +182,7 @@ async function launchLinux({ port, hubHome, daemonArgs }: LaunchParams): Promise
     } catch {}
   }
 
-  const child = spawn(process.execPath, [DAEMON_PATH, ...daemonArgs], {
+  const child = spawn(nodePath, [DAEMON_PATH, ...daemonArgs], {
     detached: true,
     stdio: "ignore",
     env,
@@ -189,7 +191,7 @@ async function launchLinux({ port, hubHome, daemonArgs }: LaunchParams): Promise
 }
 
 function launchDarwin({ port, hubHome, daemonArgs }: LaunchParams): void {
-  const child = spawn(process.execPath, [DAEMON_PATH, ...daemonArgs], {
+  const child = spawn(resolveStableExecPath(), [DAEMON_PATH, ...daemonArgs], {
     detached: true,
     stdio: "ignore",
     env: buildCleanDaemonEnv({ T3_HUB_HOME: hubHome, T3_HUB_PORT: String(port) }),

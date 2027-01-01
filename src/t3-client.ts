@@ -391,7 +391,7 @@ export class LocalT3Client {
         },
       });
       const client = new Client(
-        { name: this.clientName, version: "0.3.0" },
+        { name: this.clientName, version: "0.3.1" },
         { capabilities: {} },
       );
       await client.connect(transport);
@@ -431,7 +431,7 @@ export class LocalT3Client {
           "io.modelcontextprotocol/clientCapabilities": {
             extensions: { "io.modelcontextprotocol/events": {} },
           },
-          "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.3.0" },
+          "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.3.1" },
         },
       },
     });
@@ -727,7 +727,7 @@ export class LocalT3Client {
               "io.modelcontextprotocol/clientCapabilities": {
                 extensions: { "io.modelcontextprotocol/events": {} },
               },
-              "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.3.0" },
+              "io.modelcontextprotocol/clientInfo": { name: this.clientName, version: "0.3.1" },
             },
           },
         });

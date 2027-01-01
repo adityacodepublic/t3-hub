@@ -16,7 +16,7 @@ import {
   renderSystemdUnit,
   renderWindowsBootTask,
 } from "../src/boot-service.ts";
-import { assertLoopbackUrl, isPidAlive, writeJsonFile } from "../src/config.ts";
+import { assertLoopbackUrl, isPidAlive, resolveStableExecPath, writeJsonFile } from "../src/config.ts";
 import { T3HubDaemon } from "../src/daemon.ts";
 import {
   type HubEventEnvelope,
@@ -75,6 +75,9 @@ describe("t3-hub high-signal integration tests", () => {
   it("rejects non-loopback URLs and fans out filtered SSE events with replay", async () => {
     assert.throws(() => assertLoopbackUrl("https://evil.example.com/mcp", "T3_MCP_URL"), /Refusing non-local/);
     assert.equal(assertLoopbackUrl("http://127.0.0.1:4101/", "HUB"), "http://127.0.0.1:4101");
+    const stableNode = resolveStableExecPath();
+    assert.ok(fs.existsSync(stableNode));
+    assert.doesNotMatch(stableNode, /fnm_multishells/i);
 
     const hubHome = makeTempDir("t3-hub-sse-");
     const port = await getFreePort();

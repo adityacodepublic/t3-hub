@@ -2,7 +2,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { ensureDir, readJsonFile, writeJsonFile } from "./config.ts";
+import { ensureDir, readJsonFile, resolveStableExecPath, writeJsonFile } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -83,7 +83,7 @@ export function inferCommandForScript(scriptPath: string, explicitCmd?: string):
   if (ext === ".py") return process.platform === "win32" ? "python" : "python3";
   if (ext === ".sh") return "sh";
   if (ext === ".ps1") return "powershell.exe";
-  return process.execPath;
+  return resolveStableExecPath();
 }
 
 async function killProcessTree(child: ChildProcess): Promise<void> {

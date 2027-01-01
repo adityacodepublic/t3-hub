@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { BootServiceStatus } from "./boot-service.ts";
 import { ensureHubRunning } from "./bootstrap.ts";
-import { assertLoopbackUrl, getHubHome, getHubUrl } from "./config.ts";
+import { assertLoopbackUrl, getHubHome, getHubUrl, resolveStableExecPath } from "./config.ts";
 import type { HubStatus, T3ServerState } from "./daemon.ts";
 import type { ServiceInfo, ServiceStatus } from "./supervisor.ts";
 import type {
@@ -341,7 +341,7 @@ export function useT3Event<T = Record<string, unknown>>(
           const svc = await ensureService(scriptPath, {
             id: opts.id,
             cwd: opts.cwd || process.cwd(),
-            cmd: opts.cmd || process.execPath,
+            cmd: opts.cmd || resolveStableExecPath(),
             args: opts.args ?? process.argv.slice(2),
             env: opts.env,
             force: true,
